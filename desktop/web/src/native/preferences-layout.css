@@ -18,8 +18,6 @@
 .appearance-effect-toggles{display:flex;align-items:center;flex-wrap:wrap;gap:12px 32px;margin-block:22px}.appearance-effect-toggles>.native-setting-check{margin:0;display:inline-flex;align-items:center}
 
 /* A fixed one-line settings rail; selection belongs to its own row. */
-.native-preferences.preview5-preferences .native-preferences-layout{grid-template-columns:230px minmax(0,1fr)}
-.preview5-preferences .settings-navigation>button{height:36px;min-height:36px}
 .preview5-preferences .settings-navigation .preferences-nav-label{display:block;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .preview5-preferences .settings-navigation>button.active{background:var(--settings-selected,var(--hover));transition:none}
 :root[data-theme=marcel-light] .settings-navigation{--settings-selected:color-mix(in srgb,var(--marcel-accent) 16%,var(--marcel-side))}

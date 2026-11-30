@@ -18,3 +18,6 @@
 :lang(en) .memory-cache-row{grid-template-columns:minmax(0,1fr) 86px 68px}
 
 :lang(en) .themed-select-option>span{min-width:0;white-space:normal;overflow-wrap:anywhere}
+
+/* Preserve the original English rail width; use short, single-line labels. */
+:lang(en) .preview5-preferences .native-preferences-layout{grid-template-columns:210px minmax(0,1fr)}
