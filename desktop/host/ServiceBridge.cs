@@ -15,6 +15,7 @@ public sealed partial class WorkbenchWindow {
   if(method=="updates.check")return await Updates.Check();
   if(method=="updates.download")return Updates.Start();
   if(method=="updates.install"){
+   if(archiveMoving)throw new InvalidOperationException("历史目录正在迁移，请稍候。");
    if(WorkbenchHost.SmokeRoot!=null)throw new InvalidOperationException("隔离验证实例不修改安装。更新安装由独立安装验证覆盖");
    Updates.Install((path,release)=>{
     lock(fileGate){foreach(var job in fileJobs.Values){lock(job.Gate){if(job.Status=="queued"||job.Status=="running"||job.Status=="undoing")throw new InvalidOperationException("文件传输尚未结束，请完成或取消传输后安装更新");}}}

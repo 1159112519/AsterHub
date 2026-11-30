@@ -9,7 +9,7 @@ using System.Security.Cryptography;
 using System.Web.Script.Serialization;
 
 public sealed class StorageTrashEntry {
- public string Id,DeviceId,Endpoint,Original,Held,Name,State="planned";public long Bytes;public DateTime Stamp,Created;public bool Restored,Directory;
+ public string Id,DeviceId,Endpoint,Original,Held,Name,State="planned";public long Bytes;public DateTime Stamp,Created;public bool Restored,Directory;public long? RemainingBytes;
 }
 public sealed partial class WorkbenchWindow {
  readonly object storageGate=new object();readonly Dictionary<string,StorageScanJob> storageScans=new Dictionary<string,StorageScanJob>();readonly StorageSnapshotCache storageSnapshots=new StorageSnapshotCache();readonly Dictionary<string,StorageSnapshotSummary> storageSummaries=new Dictionary<string,StorageSnapshotSummary>();System.Threading.Timer storageCacheTimer;readonly SemaphoreSlim storageQueries=new SemaphoreSlim(1,1),storageActions=new SemaphoreSlim(1,1);readonly List<Task> storageWrites=new List<Task>();bool storageClosing;
@@ -21,7 +21,7 @@ public sealed partial class WorkbenchWindow {
  [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
  long EvictUnusedStorage(){if(!storageQueries.Wait(0))return 0;try{lock(storageGate){long removed=storageSnapshots.Trim(DateTime.UtcNow,storageWindowVisible);removed+=ReleaseStorageResults();return removed;}}finally{storageQueries.Release();}}
  void TrimStorageCache(){long removed=EvictUnusedStorage();if(removed>=500000)GC.Collect(2,GCCollectionMode.Forced,false,false);}
- void CacheStorageSnapshot(string deviceId,StorageSnapshot snapshot){lock(storageGate){if(snapshot.Nodes.Count<=50000)storageSnapshots.Put(deviceId,snapshot,DateTime.UtcNow);else storageSnapshots.Remove(deviceId);storageSummaries.Remove(deviceId);ReleaseStorageResults();if(storageCacheTimer==null&&!storageClosing)storageCacheTimer=new System.Threading.Timer(_=>TrimStorageCache(),null,15000,15000);}}
+ void CacheStorageSnapshot(string deviceId,StorageSnapshot snapshot){lock(storageGate){if(!snapshot.IsStaged&&snapshot.Nodes.Count<=50000)storageSnapshots.Put(deviceId,snapshot,DateTime.UtcNow);else storageSnapshots.Remove(deviceId);storageSummaries.Remove(deviceId);ReleaseStorageResults();if(storageCacheTimer==null&&!storageClosing)storageCacheTimer=new System.Threading.Timer(_=>TrimStorageCache(),null,15000,15000);}}
  object StorageStatus(Server server,string deviceId){
   StorageSnapshotSummary summary;StorageScanJob job;
   lock(storageGate){storageSummaries.TryGetValue(deviceId,out summary);storageScans.TryGetValue(deviceId,out job);}
@@ -30,8 +30,10 @@ public sealed partial class WorkbenchWindow {
    summary=StorageSnapshotSummary.Read(path);
    lock(storageGate){if(summary==null)storageSummaries.Remove(deviceId);else storageSummaries[deviceId]=summary;}
   }
-  if(summary!=null){var metadata=summary.Metadata;summary=summary.Overlay(ReadStorageTrash().Where(x=>x.DeviceId==deviceId&&x.Endpoint==metadata.Endpoint&&!x.Restored&&(x.State=="moved"||x.State=="deleted")&&x.Created>=metadata.Created).Select(x=>new StorageSummaryRemoval{Path=x.Original,Bytes=x.Bytes,Directory=x.Directory}));}
-  QueueStorageIndex(server,deviceId);return new{deviceId=deviceId,preparation=StorageIndexState(deviceId),job=job==null?null:job.View(),snapshot=summary!=null&&summary.Metadata.DeviceId==deviceId&&summary.Metadata.Endpoint==StorageEndpoint(server)?summary.View():null,records=StorageScopes.Records(deviceId,StorageEndpoint(server)).Select(file=>StorageScopes.Summary(file).View()).ToArray(),isLocal=server.IsLocal};
+  var trash=ReadStorageTrash();
+  Func<StorageSnapshotSummary,StorageSnapshotSummary> overlay=value=>value.Overlay(trash.Where(x=>MasksSnapshot(x,deviceId,value.Metadata.Endpoint,value.Metadata.Created)).Select(x=>new StorageSummaryRemoval{Path=x.Original,Bytes=x.Bytes,Directory=x.Directory}));
+  if(summary!=null)summary=overlay(summary);
+  QueueStorageIndex(server,deviceId);return new{deviceId=deviceId,preparation=StorageIndexState(deviceId),job=job==null?null:job.View(),snapshot=summary!=null&&summary.Metadata.DeviceId==deviceId&&summary.Metadata.Endpoint==StorageEndpoint(server)?summary.View():null,records=StorageScopes.Records(deviceId,StorageEndpoint(server)).Select(file=>overlay(StorageScopes.Summary(file)).View()).ToArray(),isLocal=server.IsLocal};
  }
  object[] StorageDirectoryRoots(Server server,string home,string current){
   if(server.IsLocal){var roots=new List<object>();foreach(var drive in DriveInfo.GetDrives()){try{var drivePath=drive.RootDirectory.FullName;var type=drive.DriveType;string label="";long? total=null,used=null;bool available=true;
@@ -46,7 +48,7 @@ public sealed partial class WorkbenchWindow {
   var server=devices.Find(FileText(p,"deviceId",devices.Selected)).Copy();string deviceId=DeviceRegistry.Id(server);
   lock(storageGate)if(storageClosing)throw new IOException("存储任务正在退出");
   if(method=="storage.lease"){lock(storageGate)storageSnapshots.Lease(deviceId,FileText(p,"active").Equals("true",StringComparison.OrdinalIgnoreCase),DateTime.UtcNow);return true;}
-  if(method=="storage.trash.list")return await Task.Run(()=>DeviceTrash(server).Select(x=>new{id=x.Id,name=x.Name,path=x.Original,bytes=x.Bytes,directory=x.Directory,created=x.Created.ToString("o"),state=x.State}).ToArray());
+  if(method=="storage.trash.list")return await Task.Run(()=>DeviceTrash(server).Select(x=>new{id=x.Id,name=x.Name,path=x.Original,bytes=x.RemainingBytes??x.Bytes,directory=x.Directory,created=x.Created.ToString("o"),state=x.State}).ToArray());
   if(method=="storage.trash.delete"||method=="storage.trash.restore"){
    bool deleting=method=="storage.trash.delete";
    if(deleting&&!FileText(p,"confirm").Equals("true",StringComparison.OrdinalIgnoreCase))throw new IOException("请确认永久删除");
@@ -74,7 +76,7 @@ public sealed partial class WorkbenchWindow {
     else{await fileReadSlots.WaitAsync(fileLifetime.Token);try{using(var c=new FileConnection(server)){await c.Connect(fileLifetime.Token).ConfigureAwait(false);scanRoots=StoragePaths.WindowsSftp(c.Home)?c.Enumerate("/",fileLifetime.Token).Where(x=>x.IsDirectory&&System.Text.RegularExpressions.Regex.IsMatch(x.FullPath,@"^/[A-Za-z]:/?$")).Select(x=>x.FullPath).ToArray():new[]{"/"};}}finally{fileReadSlots.Release();}}
     if(scanRoots.Length==0)throw new IOException("暂无可用磁盘");
    }
-   StorageScanJob job;lock(storageGate){StorageScanJob previous;if(storageScans.TryGetValue(deviceId,out previous)&&previous.Work!=null&&!previous.Work.IsCompleted)throw new IOException("此设备已有扫描，可暂停或取消后重试");foreach(var obsolete in storageScans.Where(x=>x.Key!=deviceId&&x.Value.Work!=null&&x.Value.Work.IsCompleted).Select(x=>x.Key).Take(Math.Max(0,storageScans.Count-15)).ToArray()){storageScans.Remove(obsolete);storageSnapshots.Remove(obsolete);}if(storageScans.Values.Count(x=>new[]{"queued","enumerating","paused","aggregating"}.Contains(x.Status))>=2)throw new IOException("最多同时扫描两台设备，请等待或取消现有扫描");job=new StorageScanJob(server,FileText(p,"path"),scanRoots);storageScans[deviceId]=job;job.Work=Task.Run(async()=>{await job.Run(async(snapshot,token)=>{try{await snapshot.SaveAsync(StorageScopes.ScopeFile(snapshot),token,async commit=>{await storageQueries.WaitAsync(token).ConfigureAwait(false);try{string source=StorageScopes.ScopeFile(snapshot),viewed=StorageFile(deviceId);var viewedSummary=StorageScopes.Summary(viewed);commit();if(viewedSummary==null||viewedSummary.Metadata.Endpoint!=snapshot.Endpoint||viewedSummary.Metadata.DeviceId!=deviceId)StorageScopes.Activate(deviceId,source);if(source==StorageFile(deviceId)){ApplyTrashToSnapshot(snapshot,ReadStorageTrash());CacheStorageSnapshot(deviceId,snapshot);}}finally{storageQueries.Release();}}).ConfigureAwait(false);}catch(OperationCanceledException){throw;}catch(Exception error){DiagnosticsLog.Write("storage-index-save",error);throw new IOException("无法保存扫描索引，已保留上次结果",error);}});if(job.Status=="ready")try{foreach(string source in StorageScopes.Records(deviceId,StorageEndpoint(server)))QueueStorageIndex(server,deviceId,false,source);}catch(Exception e){DiagnosticsLog.Write("storage-index-after-scan",e);}});}return job.View();
+   StorageScanJob job;lock(storageGate){StorageScanJob previous;if(storageScans.TryGetValue(deviceId,out previous)&&previous.Work!=null&&!previous.Work.IsCompleted)throw new IOException("此设备已有扫描，可暂停或取消后重试");foreach(var obsolete in storageScans.Where(x=>x.Key!=deviceId&&x.Value.Work!=null&&x.Value.Work.IsCompleted).Select(x=>x.Key).Take(Math.Max(0,storageScans.Count-15)).ToArray()){storageScans.Remove(obsolete);storageSnapshots.Remove(obsolete);}if(storageScans.Values.Count(x=>new[]{"queued","enumerating","paused","aggregating"}.Contains(x.Status))>=2)throw new IOException("最多同时扫描两台设备，请等待或取消现有扫描");job=new StorageScanJob(server,FileText(p,"path"),scanRoots);storageScans[deviceId]=job;job.Work=Task.Run(async()=>{await job.Run(async(snapshot,token)=>{try{await snapshot.SaveAsync(StorageScopes.ScopeFile(snapshot),token,async commit=>{await storageQueries.WaitAsync(token).ConfigureAwait(false);try{string source=StorageScopes.ScopeFile(snapshot),viewed=StorageFile(deviceId);var viewedSummary=StorageScopes.Summary(viewed);commit();if(viewedSummary==null||viewedSummary.Metadata.Endpoint!=snapshot.Endpoint||viewedSummary.Metadata.DeviceId!=deviceId)StorageScopes.Activate(deviceId,source);if(source==StorageFile(deviceId)){if(!snapshot.IsStaged)ApplyTrashToSnapshot(snapshot,ReadStorageTrash());CacheStorageSnapshot(deviceId,snapshot);}}finally{storageQueries.Release();}}).ConfigureAwait(false);}catch(OperationCanceledException){throw;}catch(Exception error){DiagnosticsLog.Write("storage-index-save",error);throw new IOException("无法保存扫描索引，已保留上次结果",error);}});if(job.Status=="ready")try{foreach(string source in StorageScopes.Records(deviceId,StorageEndpoint(server)))QueueStorageIndex(server,deviceId,false,source);}catch(Exception e){DiagnosticsLog.Write("storage-index-after-scan",e);}});}return job.View();
   }
   if(method=="storage.control"){StorageScanJob job;lock(storageGate){if(!storageScans.TryGetValue(deviceId,out job)||job.Id!=FileText(p,"id"))throw new IOException("扫描任务已改变");}string action=FileText(p,"action");lock(job.Gate){if(action=="cancel"){job.Cancel.Cancel();job.Resume.Set();}else if(action=="pause"&&job.Status=="enumerating"){job.Resume.Reset();job.Status="paused";}else if(action=="resume"&&job.Status=="paused"){job.Status="enumerating";job.Resume.Set();}else throw new IOException("此任务当前无法执行该操作");}return job.View();}
   if(method=="storage.status")return await Task.Run(()=>StorageStatus(server,deviceId));
@@ -92,7 +94,7 @@ public sealed partial class WorkbenchWindow {
    if(snapshot==null&&await Task.Run(()=>StoragePagedIndex.Supported(indexFile))){
     using(var pages=await Task.Run(()=>StoragePagedIndex.Open(indexFile,fileLifetime.Token))){
      var metadata=pages.Metadata;if(metadata.DeviceId!=deviceId||metadata.Endpoint!=StorageEndpoint(server))throw new IOException("请先扫描一个文件夹");if(metadata.Id!=FileText(p,"snapshotId"))throw new IOException("扫描结果已更新，请重新选择项目");
-     await Task.Run(()=>pages.ApplyRemoved(ReadStorageTrash().Where(x=>x.DeviceId==deviceId&&x.Endpoint==metadata.Endpoint&&!x.Restored&&(x.State=="moved"||x.State=="deleted")&&x.Created>=metadata.Created).Select(x=>new StorageSummaryRemoval{Path=x.Original,Bytes=x.Bytes,Directory=x.Directory}),fileLifetime.Token));NoteStorageIndexRead(indexFile);
+     await Task.Run(()=>pages.ApplyRemoved(ReadStorageTrash().Where(x=>MasksSnapshot(x,deviceId,metadata.Endpoint,metadata.Created)).Select(x=>new StorageSummaryRemoval{Path=x.Original,Bytes=x.Bytes,Directory=x.Directory}),fileLifetime.Token));NoteStorageIndexRead(indexFile);
      if(method=="storage.query")return await Task.Run(()=>pages.Query(p,fileLifetime.Token));
      if(method=="storage.locate")return await Task.Run(()=>pages.DirectoryAt(FileText(p,"path")).View());
      return await StorageAction(server,deviceId,metadata,p,method,pages.Node);
@@ -138,11 +140,19 @@ public sealed partial class WorkbenchWindow {
  void SaveStorageTrash(List<StorageTrashEntry> entries){lock(StorageTrashFileGate)SaveStorageTrashLocked(entries);}
  void SaveStorageTrashLocked(List<StorageTrashEntry> entries){Directory.CreateDirectory(Path.GetDirectoryName(StorageTrashFile));string temp=StorageTrashFile+".tmp";File.WriteAllText(temp,new JavaScriptSerializer{MaxJsonLength=16000000}.Serialize(entries));if(File.Exists(StorageTrashFile))File.Replace(temp,StorageTrashFile,null);else File.Move(temp,StorageTrashFile);}
  sealed class CleanupJob {
-  internal readonly object Gate=new object();internal string Id,DeviceId,Action,Status="queued",Error="";internal string[] Names,Targets;internal string Snapshot;internal int Done,Success;internal readonly List<object> Failures=new List<object>();internal DateTime Created=DateTime.UtcNow;internal DateTime? Finished;
-  internal void Progress(string id,string name,Exception error){lock(Gate){Done++;if(error==null)Success++;else Failures.Add(new{id,name,error=error.GetBaseException().Message});}}
-  internal object View(){lock(Gate)return new{id=Id,deviceId=DeviceId,action=Action,targets=Targets,snapshot=Snapshot,names=Names.Take(2).ToArray(),total=Names.Length,done=Done,succeeded=Success,status=Status,error=Error,failures=Failures.ToArray(),created=Created.ToString("o"),finished=Finished.HasValue?Finished.Value.ToString("o"):null};}
+  internal readonly object Gate=new object();internal string Id,DeviceId,Action,Status="queued",Error="";internal string[] Names,Targets;internal string Snapshot;internal int Done,Success;internal readonly List<object> Failures=new List<object>();internal DateTime Created=DateTime.UtcNow;internal DateTime? Finished;internal string Current="",Phase="";internal int InnerDone,InnerTotal;internal long BytesRemaining;
+  internal void DeletePhase(string name,string phase,int total=0,long bytes=0){lock(Gate){Current=name;Phase=phase;InnerDone=0;InnerTotal=total;BytesRemaining=bytes;}}
+  internal void DeletedChild(long bytes=0){lock(Gate){InnerDone++;BytesRemaining=Math.Max(0,BytesRemaining-Math.Max(0,bytes));}}
+  internal void Progress(string id,string name,Exception error){lock(Gate){Current="";Phase="";InnerDone=InnerTotal=0;Done++;if(error==null)Success++;else Failures.Add(new{id,name,error=error.GetBaseException().Message});}}
+  internal object View(){lock(Gate)return new{id=Id,deviceId=DeviceId,action=Action,targets=Targets,snapshot=Snapshot,names=Names.Take(2).ToArray(),total=Names.Length,done=Done,succeeded=Success,status=Status,current=Current,phase=Phase,innerDone=InnerDone,innerTotal=InnerTotal,error=Error,failures=Failures.ToArray(),created=Created.ToString("o"),finished=Finished.HasValue?Finished.Value.ToString("o"):null};}
  }
  readonly Dictionary<string,CleanupJob> cleanupJobs=new Dictionary<string,CleanupJob>();
+ // A partially restored directory no longer matches the original scan. A fresh scan
+ // can show the surviving subtree, but older results must not resurrect deleted files.
+ static bool MasksSnapshot(StorageTrashEntry entry,string deviceId,string endpoint,DateTime created){
+  return entry.DeviceId==deviceId&&entry.Endpoint==endpoint&&entry.Created>=created&&!string.IsNullOrEmpty(entry.Original)&&
+   ((!entry.Restored&&(entry.State=="moved"||entry.State=="deleted"))||(entry.Restored&&entry.RemainingBytes.HasValue));
+ }
  static bool ActiveTrash(StorageTrashEntry x){return !x.Restored&&x.State!="failed"&&x.State!="deleted"&&x.State!="restored";}
  List<StorageTrashEntry> DeviceTrash(Server server){string device=DeviceRegistry.Id(server),endpoint=StorageEndpoint(server);return ReadStorageTrash().Where(x=>x.DeviceId==device&&x.Endpoint==endpoint&&ActiveTrash(x)).OrderByDescending(x=>x.Created).ToList();}
  object QueueCleanup(Server server,string action,string[] names,Action<CleanupJob,FileConnection> run,string[] targets,string snapshot=null){
@@ -150,6 +160,7 @@ public sealed partial class WorkbenchWindow {
   lock(storageGate){
    if(storageClosing)throw new IOException("存储任务正在退出");
    if(cleanupJobs.Values.Count(x=>x.Status=="queued"||x.Status=="running")>=12)throw new IOException("待处理任务过多，请稍后重试");
+   if(action!="move"&&cleanupJobs.Values.Any(x=>x.DeviceId==job.DeviceId&&x.Action!="move"&&(x.Status=="queued"||x.Status=="running")&&x.Targets.Intersect(targets,StringComparer.Ordinal).Any()))throw new IOException("所选回收区项目正在处理");
    foreach(var old in cleanupJobs.Values.Where(x=>x.Finished.HasValue).OrderByDescending(x=>x.Created).Skip(99).ToArray())cleanupJobs.Remove(old.Id);
    cleanupJobs.Add(job.Id,job);storageWrites.RemoveAll(x=>x.IsCompleted);
    storageWrites.Add(Task.Run(async()=>{
@@ -174,7 +185,7 @@ public sealed partial class WorkbenchWindow {
  static void ApplyTrashToSnapshot(StorageSnapshot snapshot,List<StorageTrashEntry> entries){
   var comparison=snapshot.IsLocal?StringComparer.OrdinalIgnoreCase:StringComparer.Ordinal;
   // Only committed moves and deletions are hidden. The underlying scan is kept so restoring can re-show it.
-  var blocked=new HashSet<string>(entries.Where(x=>x.DeviceId==snapshot.DeviceId&&x.Endpoint==snapshot.Endpoint&&!x.Restored&&(x.State=="moved"||x.State=="deleted")&&(!string.IsNullOrEmpty(x.Original))&&x.Created>=snapshot.Created).Select(x=>PathKey(x.Original)),comparison);
+  var blocked=new HashSet<string>(entries.Where(x=>MasksSnapshot(x,snapshot.DeviceId,snapshot.Endpoint,snapshot.Created)).Select(x=>PathKey(x.Original)),comparison);
   if(blocked.Count==0&&!snapshot.Nodes.Values.Any(x=>x.Removed))return;
   var pending=new Stack<StorageNode>();pending.Push(snapshot.Nodes["0"]);bool changed=false;
   while(pending.Count>0){
@@ -234,10 +245,29 @@ public sealed partial class WorkbenchWindow {
    StorageTrashEntry entry=null;Exception failure=null;
    try{
     if(!byId.TryGetValue(id,out entry))throw new IOException("回收记录不存在或已处理");
+    if(deleting)job.DeletePhase(entry.Name,"checking");
     string parent=CheckTrashEntry(server,entry);VerifyHeld(c,entry);
     if(deleting){
      if(entry.State!="moved")throw new IOException("此项目状态不确定，请先恢复");
-     if(entry.Directory)DeleteHeldDirectory(c,entry.Held);else c.RemoveOwnPart(entry.Held);
+     if(entry.Directory){
+      bool changed=false;
+      try{DeleteHeldDirectory(c,entry.Held,job,entry.Name,()=>changed=true);}
+      catch{
+       // Permanent deletion cannot undo a successful unlink. Retain an accurate recovery entry
+       // for the remaining tree, so an interrupted delete can be retried or restored.
+       if(changed&&c.Exists(entry.Held)&&c.IsDirectory(entry.Held)){
+        entry.Stamp=c.Stamp(entry.Held);
+        entry.RemainingBytes=job.BytesRemaining;
+        SaveStorageTrash(manifest);
+       }
+       throw;
+      }
+     }else{
+      job.DeletePhase(entry.Name,"deleting",1,entry.Bytes);
+      c.RemoveOwnPart(entry.Held);
+      if(c.Exists(entry.Held))throw new IOException("回收区项目已变化，已保留，请手动检查");
+      job.DeletedChild(entry.Bytes);
+     }
      entry.State="deleted";
     }else{
      FileTransferCopy.SafePath(c,parent);
@@ -253,23 +283,29 @@ public sealed partial class WorkbenchWindow {
   }
   RefreshTrashIndex(server,manifest);
  }
- void DeleteHeldDirectory(FileConnection c,string root){
+ void DeleteHeldDirectory(FileConnection c,string root,CleanupJob job,string name,Action removed){
   // Preflight the entire tree before deleting anything. Never follow links or perform a recursive API delete.
-  var pending=new Stack<string>();var directories=new List<string>();var files=new List<FileEntry>();pending.Push(root);
+  var pending=new Stack<string>();var directories=new List<string>();var files=new List<FileEntry>();long bytes=0;pending.Push(root);
   while(pending.Count>0){
    string path=pending.Pop();FileTransferCopy.SafePath(c,path);directories.Add(path);
    foreach(var child in c.Enumerate(path,fileLifetime.Token)){
     if(child.IsLink||!StorageIsChild(c.Device,root,child.FullPath))throw new IOException("文件夹包含链接或异常路径，已保留");
-    if(child.IsDirectory)pending.Push(child.FullPath);else files.Add(child);
+    if(child.IsDirectory)pending.Push(child.FullPath);else{files.Add(child);bytes=checked(bytes+Math.Max(0,child.Size));}
     if(files.Count+directories.Count+pending.Count>250000)throw new IOException("文件夹项目过多，已保留");
    }
   }
+  job.DeletePhase(name,"deleting",files.Count+directories.Count,bytes);
   foreach(var file in files){
    FileTransferCopy.SafePath(c,file.FullPath);
    if(!c.Exists(file.FullPath)||c.IsDirectory(file.FullPath)||c.Length(file.FullPath)!=file.Size||Math.Abs((c.Stamp(file.FullPath)-file.Modified.ToUniversalTime()).TotalSeconds)>1)throw new IOException("文件夹内容发生变化，剩余项目已保留");
    c.RemoveOwnPart(file.FullPath);
+   if(c.Exists(file.FullPath))throw new IOException("文件夹内容发生变化，剩余项目已保留");
+   removed();job.DeletedChild(file.Size);
   }
-  foreach(string path in directories.AsEnumerable().Reverse()){FileTransferCopy.SafePath(c,path);c.RemoveEmptyDirectory(path);}
+  foreach(string path in directories.AsEnumerable().Reverse()){
+   FileTransferCopy.SafePath(c,path);c.RemoveEmptyDirectory(path);
+   removed();job.DeletedChild();
+  }
  }
  void CancelStorageForDevice(string deviceId){
   StorageScanJob job;

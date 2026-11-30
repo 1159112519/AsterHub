@@ -24,3 +24,24 @@ export function filterTaskGroups(groups,filter='all'){
  if(filter==='all')return groups;
  return groups.map(group=>({...group,jobs:group.jobs.filter(job=>filter==='running'?isTaskRunning(group.kind,job):!isTaskRunning(group.kind,job))})).filter(group=>group.jobs.length);
 }
+
+// Each selected item carries the same weight; large folders expose real work within
+// their current slot, based on the entries found during the deletion preflight.
+export function cleanupJobProgress(job){
+ if(!isCleanupActive(job.status)||!(job.total>0))return null;
+ if(job.action==='delete'){
+  if(job.phase==='checking'&&job.done===0)return null;
+  const inner=job.innerTotal>0?Math.min(1,Math.max(0,job.innerDone/job.innerTotal)):0;
+  return Math.min(99,Math.max(0,100*(job.done+inner)/job.total));
+ }
+ return job.done>0?100*job.done/job.total:null;
+}
+
+// Include only source fields that are not already communicated by the title,
+// status, preview, time or error. An index has no secondary detail today.
+export function taskDetails(kind,job){
+ const text=typeof job.current==='string'?job.current.trim():'';
+ if(kind==='scan'&&job.kind!=='index'&&isActiveScan(job.status)&&text&&text!==job.root)return [text];
+ if(kind==='transfer'&&isActiveTransfer(job.status)&&text&&!(job.names||[]).includes(text))return [text];
+ return [];
+}

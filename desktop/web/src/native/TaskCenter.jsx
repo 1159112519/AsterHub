@@ -11,7 +11,7 @@ import {useFileTransfers,refreshFileTransfers} from './file-transfers';
 import {storageJobs,cleanupJobs} from './storage-jobs';
 import {readTaskInbox,writeTaskInbox,recordTaskInbox,dismissTask,clearFinishedTasks,canClearFinishedTask,taskInboxGroups,isTaskRunning,taskIdentity} from './task-inbox';
 import {updateStore,useUpdateTask} from './update-task';
-import {buildTaskGroups,countPendingTasks,formatTransferSize,transferLabels,isActiveScan,filterTaskGroups} from './task-center-model';
+import {buildTaskGroups,countPendingTasks,formatTransferSize,transferLabels,isActiveScan,filterTaskGroups,cleanupJobProgress,taskDetails} from './task-center-model';
 import './task-center.css';
 
 const sections={update:['应用更新',Download],transfer:['文件传输',ArrowRightLeft],scan:['扫描与索引',ScanLine],cleanup:['存储清理',Trash2]};
@@ -67,6 +67,8 @@ export function TaskCenter({devices,onOpenStorage,onOpenUpdates}){useLocale();
   const key=taskIdentity(kind,job),blocked=Boolean(pending[key]),{status}=job;
   const running=isTaskRunning(kind,job),stamp=job.time||job.created;
   let name,meta,progress,indeterminate=false,state='normal',statusText,actions=[];
+  const details=taskDetails(kind,job), failures=kind==='cleanup'?(job.failures||[]):[];
+  const detailId=triggerId+'-detail-'+key;
   if(kind==='update'){
    name='AsterHub '+job.latest;statusText=updateLabels[status];
    if(status==='downloading'||status==='cancelling'){progress=Math.round(job.progress||0);meta=progress+'%'}
@@ -88,30 +90,33 @@ export function TaskCenter({devices,onOpenStorage,onOpenUpdates}){useLocale();
    if(status==='completed')state='success';if(status==='failed'||status==='undo-failed')state='error';
   }else if(kind==='cleanup'){
    name=cleanupAction[job.action]||'存储清理';statusText=cleanupStatus[status]||'已结束';
-   meta=[deviceName(job.deviceId),job.names?.join('、'),running?`${job.done} / ${job.total} 项`:`成功 ${job.succeeded} / ${job.total} 项`].filter(Boolean).join(' · ');
-   if(running){if(job.done>0)progress=100*job.done/job.total;else indeterminate=true;}
+   if(job.action==='delete'&&status==='running'&&job.phase)statusText=job.phase==='checking'?'正在检查回收项目':'正在删除回收项目';
+   const count=running?t("{0} / {1} 项",[job.done,job.total]):t("成功 {0} / {1} 项",[job.succeeded,job.total]);
+   meta=[tr(deviceName(job.deviceId)),job.current||job.names?.join('、'),count].filter(Boolean).join(' · ');
+   if(running){progress=cleanupJobProgress(job);indeterminate=progress===null;}
    if(status==='completed')state='success';if(status==='partial')state='warning';if(status==='failed')state='error';
   }else{
    name=job.kind==='index'?'存储查询索引':job.root||'磁盘扫描';statusText=job.kind==='index'?(job.current||'正在构建索引'):(scanLabels[status]||'扫描已结束');
-   meta=[deviceName(job.deviceId),job.kind==='index'?job.root:null,Number.isFinite(job.enumerated)?`${integer.format(job.enumerated)} 项`:''].filter(Boolean).join(' · ');
+   meta=[tr(deviceName(job.deviceId)),job.kind==='index'?job.root:null,Number.isFinite(job.enumerated)?t("{0} 项",[integer.format(job.enumerated)]):''].filter(Boolean).join(' · ');
    indeterminate=isActiveScan(status)&&status!=='paused';
    if(status==='ready'){state=job.partial?'warning':'success';if(job.partial)statusText='部分完成'}
    if(status==='failed')state='error';
    if(labels.has(job.deviceId))actions.push([status==='ready'?'查看结果':'查看',()=>{close();onOpenStorage(job.deviceId)},ArrowUpRight]);
   }
   const error=errors[key]||job.error;
-  const failures=kind==='cleanup'?job.failures||[]:[];
   const Icon=state==='success'?Check:sections[kind][1];
   const dismiss=()=>setInbox(old=>dismissTask(recordTaskInbox(old,[{kind,jobs:[job]}]),kind,job));
   return <article key={key} className="task-center-row" data-kind={kind} data-task-id={key} data-state={state}>
    <div className="task-center-job-icon"><Icon size={17} aria-hidden="true"/></div>
    <div className="task-center-task-title"><strong title={tr(name)}>{tr(name)}</strong><div className="task-center-status-actions"><span className="task-center-state">{tr(state==='success'&&<Check size={13} aria-hidden="true"/>)}{tr(statusText)}</span>{tr(!running&&<IconButton icon={X} label={tr('关闭任务通知：'+name)} onClick={dismiss}/>)}</div></div>
-   {tr((meta||actions.length>0)&&<div className="task-center-task-foot"><span title={tr(meta)}>{tr(meta)}</span><div>{tr(actions.map(([label,run,icon])=><Button key={label} disabled={blocked} onClick={run} icon={icon}>{tr(label)}</Button>))}{meta&&<Button aria-expanded={expanded===key} onClick={()=>setExpanded(old=>old===key?null:key)} icon={ChevronDown}>{t("详情")}</Button>}</div></div>)}
-   {tr((Number.isFinite(progress)||indeterminate)&&<div className="task-center-progress" role="progressbar" aria-label={tr(name+'进度')} aria-valuemin={0} aria-valuemax={100} aria-valuenow={indeterminate?undefined:Math.round(Math.max(0,Math.min(100,progress)))} data-indeterminate={indeterminate}><i style={indeterminate?undefined:{width:Math.max(0,Math.min(100,progress))+'%'}}/></div>)}
+   {tr((meta||actions.length>0||details.length>0||failures.length>0)&&<div className="task-center-task-foot"><span title={tr(meta)}>{tr(meta)}</span><div>{tr(actions.map(([label,run,icon])=><Button key={label} disabled={blocked} onClick={run} icon={icon}>{tr(label)}</Button>))}{(details.length>0||failures.length>0)&&<Button aria-expanded={expanded===key} aria-controls={detailId} onClick={()=>setExpanded(old=>old===key?null:key)} icon={ChevronDown}>{t("详情")}</Button>}</div></div>)}
+   {tr((Number.isFinite(progress)||indeterminate)&&<div className="task-center-progress" role="progressbar" aria-label={`${tr(name)} · ${t("进度")}`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={indeterminate?undefined:Math.round(Math.max(0,Math.min(100,progress)))} data-indeterminate={indeterminate}><i style={indeterminate?undefined:{width:Math.max(0,Math.min(100,progress))+'%'}}/></div>)}
    {tr(stamp&&Number.isFinite(Date.parse(stamp))&&<time className="task-center-time" dateTime={stamp} title={tr(new Date(stamp).toLocaleString(locale()))}>{tr(timeFormat.format(new Date(stamp)))}</time>)}
-   <div className="task-center-details" data-expanded={expanded===key}><div><p>{tr(meta)}</p></div></div>
+   {(details.length>0||failures.length>0)&&<div id={detailId} className="task-center-details" aria-hidden={expanded!==key} data-expanded={expanded===key}><div>
+    {details.map(text=><p key={text} title={text}>{text}</p>)}
+    {failures.length>0&&<ul className="task-center-failures">{failures.map((item,i)=><li key={item.id||i}>{item.name}：{tr(item.error)}</li>)}</ul>}
+   </div></div>}
    {tr(error&&<p className="task-center-error" role="status">{tr(error)}</p>)}
-   {tr(!!failures.length&&<details className="task-center-failures"><summary>{tr(failures.length)}{t(" 项未处理")}</summary><ul>{failures.map((item,i)=><li key={item.id||i}>{item.name}：{tr(item.error)}</li>)}</ul></details>)}
   </article>;
  }
  return <div ref={anchor} className="task-center-anchor">

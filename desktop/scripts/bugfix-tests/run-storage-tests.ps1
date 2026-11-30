@@ -64,7 +64,7 @@ $hostArgs+=@(Get-ChildItem (Join-Path $sourceRoot 'host') -Filter *.cs -Recurse 
 & (Join-Path $framework 'csc.exe') @hostArgs | Tee-Object -FilePath (Join-Path $EvidenceRoot 'host-compile.txt')
 if($LASTEXITCODE -ne 0){throw 'Isolated storage host compile failed'}
 $bridgeExe=Join-Path $EvidenceRoot 'StorageBridgeTests.exe'
-$bridgeArgs=@('/nologo',('/out:'+$bridgeExe),'/r:System.dll','/r:System.Core.dll','/r:System.Xaml.dll',('/r:'+$hostExe),('/r:'+(Join-Path $EvidenceRoot 'AsterHub.Core.dll')),('/r:'+(Join-Path $framework 'WPF/PresentationFramework.dll')),('/r:'+(Join-Path $framework 'WPF/PresentationCore.dll')),('/r:'+(Join-Path $framework 'WPF/WindowsBase.dll')),(Join-Path $PSScriptRoot 'StorageBridgeTests.cs'))
+$bridgeArgs=@('/nologo',('/out:'+$bridgeExe),'/r:System.dll','/r:System.Core.dll','/r:System.Xaml.dll',('/r:'+$hostExe),('/r:'+(Join-Path $EvidenceRoot 'AsterHub.Core.dll')),('/r:'+(Join-Path $EvidenceRoot 'AsterHub.Platform.Windows.dll')),('/r:'+(Join-Path $framework 'WPF/PresentationFramework.dll')),('/r:'+(Join-Path $framework 'WPF/PresentationCore.dll')),('/r:'+(Join-Path $framework 'WPF/WindowsBase.dll')),(Join-Path $PSScriptRoot 'StorageBridgeTests.cs'))
 & (Join-Path $framework 'csc.exe') @bridgeArgs
 if($LASTEXITCODE -ne 0){throw 'Storage bridge regression compile failed'}
 & $bridgeExe | Tee-Object -FilePath (Join-Path $EvidenceRoot 'bridge-green.txt')

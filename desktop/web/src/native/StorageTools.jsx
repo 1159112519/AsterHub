@@ -6,11 +6,12 @@ import {Toolbar} from '../foundation/ui';
 import {ToolNavigation} from '../foundation/ToolNavigation';
 import {useDismissableLayer} from '../foundation/overlay';
 import {animateDirectoryTransition} from '../foundation/directory-motion';
+import {cleanupPathsOverlap, pruneMovedItems, pruneMovedNode, captureStorageTiles, animateStorageTiles} from './storage-cleanup-view';
 import {subscribeReducedMotion,reducedMotion} from '../motion';
 import {isActiveTask,storageJobs,cleanupJobs,storageStatusResource,storageDeviceState} from './storage-jobs';
 import {useFileTransfers,refreshFileTransfers} from './file-transfers';
-import {isActiveTransfer} from './task-center-model';
-import {HardDrive,ChartNoAxesCombined,FolderOpen,File,ArrowLeft,ArrowRight,ArrowUp,ChevronDown,ChevronRight,Search,LayoutGrid,List,Copy,ClipboardPaste,Trash2,RotateCcw,RefreshCw,Pause,Play,X,ScanLine} from 'lucide-react';
+import {isActiveTransfer,cleanupJobProgress} from './task-center-model';
+import {HardDrive,ChartNoAxesCombined,FolderOpen,File,ArrowLeft,ArrowRight,ArrowUp,ChevronDown,ChevronRight,Search,LayoutGrid,List,Copy,ClipboardPaste,Trash2,RotateCcw,RefreshCw,Pause,Play,X,ScanLine,Info} from 'lucide-react';
 import {StorageScanDialog} from './StorageScanDialog';
 import {scanRecordLabel} from './storage-scan-scope';
 import {StorageSizeFilter} from './StorageSizeFilter';
@@ -46,26 +47,89 @@ function StorageWorkspace({deviceId,device,sample,samples,settings,active=true,o
   const names=scopes.map(({root})=>isDiskRoot(root)?root:root.replace(/[\\/]+$/,'').split(/[\\/]/).at(-1)||root);
   return scopes.map((record,index)=>({...record,name:names.indexOf(names[index])===names.lastIndexOf(names[index])?names[index]:record.root}));
  },[status?.records,snapshot]);
- const [recycleSelection,setRecycleSelection]=useState(new Set()),[optimistic,setOptimistic]=useState([]),[puffs,setPuffs]=useState([]);
- const optimisticSerial=useRef(0),puffTimer=useRef(null),seenCleanup=useRef(new Set());
+ const [recycleAction,setRecycleAction]=useState(null),[recycleError,setRecycleError]=useState(''),[recycleSelection,setRecycleSelection]=useState(new Set()),[optimistic,setOptimistic]=useState([]),[puffs,setPuffs]=useState([]);
+ const optimisticSerial=useRef(0),puffTimer=useRef(null),seenCleanup=useRef(new Set()),cleanupItems=useRef(new Map()),cleanupMotion=useRef(null),tileAnimations=useRef(new Set()),silentView=useRef(null);
+ const viewKey=JSON.stringify([snapshotId,tool,nodeId,layout,query,kind,minimum,age,offset,aggregateView?.ids]);
+ const viewRef=useRef(viewKey);viewRef.current=viewKey;
+ const cleanupPaths=useMemo(()=>optimistic.flatMap(entry=>entry.items??[]),[optimistic]);
  const cleanup=useSyncExternalStore(cleanupJobs.subscribe,cleanupJobs.getSnapshot);
- const deviceCleanup=useMemo(()=>(cleanup.data||[]).filter(task=>task.deviceId===deviceId),[cleanup.data,deviceId]);
+ const deviceCleanup=useMemo(()=>(Array.isArray(cleanup.data)?cleanup.data:[]).filter(task=>task.deviceId===deviceId),[cleanup.data,deviceId]);
  const hiddenIds=useMemo(()=>new Set([...optimistic.filter(task=>task.snapshot===snapshotId).flatMap(task=>task.ids),...deviceCleanup.filter(task=>task.action==='move'&&task.snapshot===snapshotId&&isActiveTask(task)).flatMap(task=>task.targets)]),[optimistic,deviceCleanup,snapshotId]);
- const recyclingIds=new Set(deviceCleanup.filter(task=>task.action!=='move'&&isActiveTask(task)).flatMap(task=>task.targets));
+ const recyclingIds=new Set([...(recycleAction?.ids??[]),...deviceCleanup.filter(task=>task.action!=='move'&&isActiveTask(task)).flatMap(task=>task.targets)]);
+ const recycleJob=deviceCleanup.find(task=>task.id===recycleAction?.job);
+ const deleteJob=recycleAction?.name==='delete'?recycleJob:deviceCleanup.find(task=>task.action==='delete'&&isActiveTask(task));
+ const deleting=recycleAction?.name==='delete'||Boolean(deleteJob);
+ const deleteProgress=deleteJob&&isActiveTask(deleteJob)?cleanupJobProgress(deleteJob):deleteJob?.status==='completed'?100:null;
+ const deleteLabel=t(deleteJob?.phase==='checking'?'正在检查回收项目':'正在删除回收项目');
  const selectableTrash=trash.filter(item=>!recyclingIds.has(item.id)),selectedTrash=selectableTrash.filter(item=>recycleSelection.has(item.id));
- useEffect(()=>()=>clearTimeout(puffTimer.current),[]);
+ const mounted=useRef(true);
+ useEffect(()=>{mounted.current=true;return()=>{mounted.current=false;clearTimeout(puffTimer.current);stopCleanupMotion();}},[]);
  useEffect(()=>{
   const terminal=deviceCleanup.filter(task=>!isActiveTask(task));
   const settled=terminal.filter(task=>!seenCleanup.current.has(task.id));
-  const own=terminal.filter(task=>optimistic.some(entry=>entry.job===task.id));
+  const own=terminal.filter(task=>optimistic.some(entry=>entry.job===task.id)||cleanupItems.current.has(task.id));
   if(!settled.length&&!own.length)return;
   settled.forEach(task=>seenCleanup.current.add(task.id));
-  const completed=new Set(own.flatMap(task=>task.snapshot!==snapshotId?[]:task.status==='completed'?task.targets:task.status==='partial'&&!task.error?task.targets.filter(id=>!task.failures.some(item=>item.id===id)):[]));
-  if(completed.size){setData(old=>old?{...old,items:old.items.filter(item=>!completed.has(item.id))}:old);}
-  if(own.length){setOptimistic(old=>old.filter(entry=>!own.some(task=>task.id===entry.job)));}
-  pageEpoch.current++;mapPages.current.clear();mapRequests.current.clear();resultPages.current.clear();folderCache.current={};folderRequests.current.clear();setFolderLoading(new Set());setFolders({});setRefresh(value=>value+1);
-  if(dialog?.type==='recycle')refreshTrash().catch(e=>setError(e.message));
- },[deviceCleanup,optimistic,snapshotId,dialog?.type]);
+  const changed=[...new Set([...settled,...own])].filter(task=>task.action!=='delete'&&(task.succeeded>0||task.status==='completed'));
+  const affected=changed.map(task=>{
+   const items=cleanupItems.current.get(task.id)??optimistic.find(entry=>entry.job===task.id)?.items;
+   const failures=new Set(task.failures?.map(item=>item.id));
+   return {snapshot:task.snapshot,items:items?.filter(item=>task.targets.includes(item.id)&&!failures.has(item.id)),move:task.action==='move'};
+  });
+  for(const task of [...settled,...own])cleanupItems.current.delete(task.id);
+  const moved=affected.filter(change=>change.move).flatMap(change=>(change.items??[]).map(item=>({...item,snapshot:change.snapshot})));
+  if(own.length||affected.length){
+   captureCleanupMotion();
+   if(moved.length)setData(old=>pruneMovedItems(old,moved,status?.isLocal));
+   if(own.length)setOptimistic(old=>old.filter(entry=>!own.some(task=>task.id===entry.job)));
+  }
+  if(affected.length){
+   const touches=page=>page&&affected.some(change=>change.items?.length?change.items.some(item=>cleanupPathsOverlap(page.node.path,item.path,status?.isLocal)):!change.snapshot||page.snapshotId===change.snapshot);
+   const removed=node=>node&&moved.some(item=>item.directory&&cleanupPathsOverlap(node.path,item.path,status?.isLocal,true));
+   const desiredDepths=new Map(Object.entries(folderCache.current).map(([key,page])=>[key,page.items.length]));
+   const pending=[...folderRequests.current];
+   pageEpoch.current++;mapRequests.current.clear();folderRequests.current.clear();setFolderLoading(new Set());
+   for(const [key,page] of mapPages.current)if(touches(page))mapPages.current.delete(key);
+   for(const [key,page] of resultPages.current)if(touches(page))resultPages.current.delete(key);
+   if(touches(navigationResult.current?.result))navigationResult.current=null;
+   let next={...folderCache.current};
+   for(const [key,page] of Object.entries(next))if(removed(page.node))delete next[key];else next[key]=pruneMovedItems(page,moved,status?.isLocal);
+   folderCache.current=next;setFolders(next);
+   if(active&&tool==='analysis'){
+    for(const [key,page] of Object.entries(next))if(touches(page)&&expanded.has(key)){
+     loadFolders(page.snapshotId,page.node.id,false,{atLeast:desiredDepths.get(key),quiet:true});
+    }
+    for(const [key,ticket] of pending)if(expanded.has(key)&&!folderRequests.current.has(key)&&!removed(next[key]?.node))loadFolders(ticket.sid,ticket.id,ticket.append,ticket.options);
+   }
+   if(touches(data)){
+    requestRevision.current++;setLoading(false);
+    if(tool==='analysis'&&removed(data.node)){
+     const parent=[...(data.crumbs||[])].reverse().find(node=>!removed(node));
+     if(parent){
+      navigationRevision.current++;setNavigating(false);setNodeId(parent.id);setSelected(new Set());setAggregateView(null);setQuery('');setKind('');setOffset(0);
+      setHistory(old=>{const entries=old.entries.filter(node=>!removed(node));const cursor=entries.findLastIndex(node=>node.id===parent.id);return cursor>=0?{entries,cursor}:{entries:[...entries,parent],cursor:entries.length};});
+      const cached=next[snapshotId+':'+parent.id];
+      setData(cached??{...data,node:parent,crumbs:data.crumbs.filter(node=>!removed(node)),items:[],bytes:0,total:0,offset:0});
+      silentView.current=JSON.stringify([snapshotId,tool,parent.id,layout,'','',minimum,age,0,undefined]);
+     }
+    }else silentView.current=viewKey;
+    setRefresh(value=>value+1);
+   }
+   void statusResource.refresh();
+  }
+  if(dialog?.type==='recycle'&&!recycleAction)refreshTrash().catch(e=>setError(e.message));
+ },[deviceCleanup,optimistic,snapshotId,dialog?.type,recycleAction]);
+ useEffect(()=>{
+  if(!recycleAction||!recycleJob||isActiveTask(recycleJob))return;
+  let current=true;
+  refreshTrash().catch(e=>{if(current)setRecycleError(e.message)}).finally(()=>{
+   if(!current)return;
+   if(recycleJob.error)setRecycleError(recycleJob.error);
+   else if(recycleJob.failures?.length)setRecycleError(t("{0} 项未处理，仍保留在回收区。",[recycleJob.failures.length]));
+   setRecycleAction(value=>value===recycleAction?null:value);
+  });
+  return()=>{current=false};
+ },[recycleAction,recycleJob?.status]);
 
  const aggregate=aggregateView?.node===nodeId&&aggregateView?.snapshot===snapshotId?aggregateView:null;
  useEffect(()=>{onToolChange?.(deviceId,tool)},[deviceId,tool,onToolChange]);
@@ -75,7 +139,17 @@ function StorageWorkspace({deviceId,device,sample,samples,settings,active=true,o
  const call=(method,params={},timeout)=>native.request(method,{deviceId,...params},timeout??(method==='storage.query'?300000:undefined));
  useLayoutEffect(()=>{const node=treeLayout.current;if(!node)return;const update=()=>{const width=node.getBoundingClientRect().width;if(width>0)setTreeAvailable(width)};update();const observer=new ResizeObserver(update);observer.observe(node);return()=>observer.disconnect()},[tool,!!snapshotId]);
  useLayoutEffect(()=>{releaseTreePointer();return releaseTreePointer},[active,tool]);
- function resetTransition(){animation.current?.cancel();animation.current=null;transition.current=null;setMapTransition(null);}
+ function stopCleanupMotion(){
+  cleanupMotion.current=null;tileAnimations.current.forEach(item=>item.cancel());tileAnimations.current.clear();
+ }
+ function captureCleanupMotion(delay=0){
+  if(!active||layout!=='map'||tool!=='analysis'||settings.reduced||preference||!content.current?.classList.contains('settled'))return;
+  cleanupMotion.current={rects:captureStorageTiles(content.current),view:viewKey,delay};
+ }
+ function resetTransition(){
+  animation.current?.cancel();animation.current=null;transition.current=null;setMapTransition(null);
+  stopCleanupMotion();clearTimeout(puffTimer.current);setPuffs(old=>old.length?[]:old);
+ }
  const focusTicket=useSyncExternalStore(storageTaskFocus.subscribe,()=>storageTaskFocus.read(deviceId));
  useEffect(()=>{if(!active||!focusTicket)return;resetTransition();setTool('analysis');setNotice('');storageTaskFocus.consume(deviceId,focusTicket)},[active,deviceId,focusTicket]);
  useEffect(()=>{
@@ -96,18 +170,23 @@ function StorageWorkspace({deviceId,device,sample,samples,settings,active=true,o
   refresh();const timer=setInterval(refresh,15000);
   return()=>{alive=false;controller.abort();off();clearInterval(timer);native.request('storage.lease',{deviceId,active:false}).catch(()=>{})};
  },[active,tool,deviceId]);
- useEffect(()=>{if(preference)resetTransition()},[preference]);
+ useEffect(()=>{if(preference||settings.reduced)resetTransition()},[preference,settings.reduced]);
  useEffect(()=>{scopeRevision.current++;setSwitching(false);setHover(null);setMenu(null);if(!active)resetTransition();document.documentElement.dataset.storageTool=active&&tool?'open':'closed';return()=>{document.documentElement.dataset.storageTool='closed'}},[active,tool]);
  useEffect(()=>{
   if(!active||!tool||!snapshotId)return;const revision=++requestRevision.current,rev=generation.current,key=JSON.stringify([snapshotId,tool,nodeId,query,kind,minimum,age,offset,refresh,aggregate?.ids]);let cancelled=false;
   const cached=navigationResult.current;if(cached&&cached.snapshotId===snapshotId&&cached.nodeId===nodeId&&tool==='analysis'&&!query&&!kind&&!aggregate&&offset===0){navigationResult.current=null;rememberPage(key,cached.result);setData(cached.result);setLoading(false);return;}
-  const plain=tool==='analysis'&&!query&&!kind&&!aggregate&&offset===0;const known=resultPages.current.get(key)||(plain&&mapPages.current.get(snapshotId+':'+nodeId));if(known){setData(known);setLoading(false);return;}
-  const timer=setTimeout(async()=>{setLoading(true);try{const result=plain?await mapPage(nodeId):await call('storage.query',{snapshotId,nodeId,mode:tool==='large'?'large':'tree',query,kind,minBytes:tool==='large'?storageQueryMinimum(minimum):0,olderThanDays:tool==='large'?age:0,offset,excludeIds:aggregate?.ids});if(cancelled||revision!==requestRevision.current||rev!==generation.current)return;rememberPage(key,result);setData(result);if(tool==='analysis'&&!query&&!kind&&!aggregate&&offset===0)cacheMapPage(result);setError('');setSelected(new Set())}catch(e){if(!cancelled&&rev===generation.current){setError(e.message);resetTransition()}}finally{if(!cancelled&&revision===requestRevision.current)setLoading(false)}},query?150:0);
+  const quiet=silentView.current===viewKey;silentView.current=null;
+  const plain=tool==='analysis'&&!query&&!kind&&!aggregate&&offset===0;const known=resultPages.current.get(key)||(plain&&mapPages.current.get(snapshotId+':'+nodeId));if(known){if(quiet)captureCleanupMotion();setData(known);setLoading(false);return;}
+  const timer=setTimeout(async()=>{if(!quiet)setLoading(true);try{const result=plain?await mapPage(nodeId):await call('storage.query',{snapshotId,nodeId,mode:tool==='large'?'large':'tree',query,kind,minBytes:tool==='large'?storageQueryMinimum(minimum):0,olderThanDays:tool==='large'?age:0,offset,excludeIds:aggregate?.ids});if(cancelled||revision!==requestRevision.current||rev!==generation.current||viewRef.current!==viewKey&&quiet)return;
+   rememberPage(key,result);if(quiet)captureCleanupMotion();setData(result);
+   if(tool==='analysis'&&!query&&!kind&&!aggregate&&offset===0)cacheMapPage(result);
+   if(!quiet){setError('');setSelected(new Set())}
+  }catch(e){if(!cancelled&&rev===generation.current&&!quiet&&!e.stale){setError(e.message);resetTransition()}}finally{if(!cancelled&&revision===requestRevision.current)setLoading(false)}},query&&!quiet?150:0);
   return()=>{cancelled=true;clearTimeout(timer);if(revision===requestRevision.current)setLoading(false)};
  },[deviceId,active,tool,snapshotId,nodeId,query,kind,minimum,age,offset,refresh,aggregate]);
  const {jobs:fileJobs}=useFileTransfers(Boolean(transfer&&isActiveTransfer(transfer.status)));
  useEffect(()=>{if(!transfer||!isActiveTransfer(transfer.status))return;const next=fileJobs.find(job=>job.id===transfer.id);if(!next||next===transfer)return;setTransfer(next);if(!isActiveTransfer(next.status))setNotice(next.status==='completed'?'复制完成，重新扫描可查看新文件':next.error||'复制任务已结束');},[transfer,fileJobs]);
- useLayoutEffect(()=>{const node=stage.current;if(!node)return;let previous=null;const observer=new ResizeObserver(entries=>{const rect=entries[0].contentRect,next={w:rect.width,h:rect.height};if(previous&&(Math.abs(next.w-previous.w)>.5||Math.abs(next.h-previous.h)>.5)&&transition.current)resetTransition();previous=next;setSize(next);setHover(null)});observer.observe(node);return()=>observer.disconnect()},[tool,layout,!!snapshotId]);
+ useLayoutEffect(()=>{const node=stage.current;if(!node)return;let previous=null;const observer=new ResizeObserver(entries=>{const rect=entries[0].contentRect,next={w:rect.width,h:rect.height};if(previous&&(Math.abs(next.w-previous.w)>.5||Math.abs(next.h-previous.h)>.5)&&(transition.current||tileAnimations.current.size||cleanupMotion.current))resetTransition();previous=next;setSize(next);setHover(null)});observer.observe(node);return()=>observer.disconnect()},[tool,layout,!!snapshotId]);
  useLayoutEffect(()=>{
   const pending=mapTransition;if(!pending||!content.current||!stage.current)return;
   animation.current=animateDirectoryTransition({content:content.current,stage:stage.current,shade:content.current.nextElementSibling,pending,outgoing:outPortal.current,incoming:inPortal.current,onComplete:()=>{if(transition.current===pending){transition.current=null;animation.current=null;setMapTransition(null)}}});
@@ -146,7 +225,7 @@ function StorageWorkspace({deviceId,device,sample,samples,settings,active=true,o
   const epoch=pageEpoch.current;
   const pending=call('storage.query',{snapshotId:sid,nodeId:id,mode:'tree',offset:0}).then(result=>{
    if(result.snapshotId!==sid||result.node.id!==id)throw new Error(tr('扫描结果已更新，请重新选择项目'));
-   if(pageEpoch.current===epoch)cacheMapPage(result);return result;
+   if(pageEpoch.current!==epoch){const error=new Error('Stale storage page');error.stale=true;throw error;}cacheMapPage(result);return result;
   }).finally(()=>{if(mapRequests.current.get(key)===pending)mapRequests.current.delete(key)});
   mapRequests.current.set(key,pending);return pending;
  }
@@ -176,36 +255,43 @@ function StorageWorkspace({deviceId,device,sample,samples,settings,active=true,o
    }
    navigationResult.current={snapshotId:sid,nodeId:node.id,result:target};setData(target);setAggregateView(null);setNodeId(node.id);setOffset(0);setQuery('');setKind('');setSelected(new Set());
    if(record)setHistory(h=>({entries:[...h.entries.slice(0,h.cursor+1),node],cursor:h.cursor+1}));else if(travelIndex!==null)setHistory(h=>({...h,cursor:travelIndex}));return true;
-  }catch(e){if(rev===generation.current){setError(e.message);resetTransition();}return false;}
+  }catch(e){if(rev===generation.current&&!e.stale){setError(e.message);resetTransition();}return false;}
   finally{if(rev===generation.current&&nav===navigationRevision.current)setNavigating(false);}
  }
- const displayData=useMemo(()=>data&&hiddenIds.size?{...data,items:data.items.filter(item=>!hiddenIds.has(item.id)),total:Math.max(0,data.total-data.items.filter(item=>hiddenIds.has(item.id)).length),bytes:Math.max(0,data.bytes-data.items.reduce((bytes,item)=>bytes+(hiddenIds.has(item.id)?item.bytes:0),0))}:data,[data,hiddenIds]);
+ const displayData=useMemo(()=>pruneMovedItems(data,cleanupPaths,status?.isLocal,hiddenIds),[data,cleanupPaths,hiddenIds,status?.isLocal]);
  const currentItems=displayData?.items||[],selection=currentItems.filter(n=>selected.has(n.id));
- async function loadFolders(sid,id,append=false){
-  const key=sid+':'+id;if(!sid||folderRequests.current.has(key)||folderCache.current[key]&&!append)return;
-  const ticket={};folderRequests.current.set(key,ticket);const rev=generation.current,epoch=pageEpoch.current;
-  setFolderLoading(old=>new Set([...old,key]));
-  try{const old=folderCache.current[key],result=append?await call('storage.query',{snapshotId:sid,nodeId:id,offset:old?.items.length||0}):await mapPage(id,sid);
-   if(rev!==generation.current||epoch!==pageEpoch.current)return;
-   const next={...result,items:append?[...(old?.items||[]),...result.items]:result.items};
+ async function loadFolders(sid,id,append=false,options=null){
+  const key=sid+':'+id;if(!sid||folderRequests.current.has(key)||folderCache.current[key]&&!append&&!options?.quiet)return;
+  const ticket={sid,id,append,options};folderRequests.current.set(key,ticket);const rev=generation.current,epoch=pageEpoch.current;
+  const valid=()=>rev===generation.current&&epoch===pageEpoch.current&&folderRequests.current.get(key)===ticket;
+  if(!options?.quiet)setFolderLoading(old=>new Set([...old,key]));
+  const queryPage=offset=>call('storage.query',{snapshotId:sid,nodeId:id,mode:'tree',offset});
+  try{const old=folderCache.current[key],result=append?await queryPage(old?.items.length||0):await mapPage(id,sid);
+   if(!valid())return;
+   const items=append?[...(old?.items||[]),...result.items]:[...result.items];
+   while(options?.quiet&&items.length<options.atLeast&&items.length<result.total){
+    const more=await queryPage(items.length);if(!valid())return;if(!more.items.length)break;items.push(...more.items);
+   }
+   const next={...result,items};
    const entries=new Map(Object.entries(folderCache.current));entries.delete(key);entries.set(key,next);while(entries.size>32)entries.delete(entries.keys().next().value);
    folderCache.current=Object.fromEntries(entries);setFolders(folderCache.current);
-  }catch(e){if(rev===generation.current&&epoch===pageEpoch.current)setError(e.message)}finally{if(folderRequests.current.get(key)===ticket){folderRequests.current.delete(key);if(rev===generation.current)setFolderLoading(old=>{const next=new Set(old);next.delete(key);return next})}}
+  }catch(e){if(valid()&&!options?.quiet)setError(e.message)}finally{if(folderRequests.current.get(key)===ticket){folderRequests.current.delete(key);if(rev===generation.current)setFolderLoading(old=>{const next=new Set(old);next.delete(key);return next})}}
  }
  useEffect(()=>{if(!active||tool!=='analysis'||!snapshotId)return;const ids=['0',...(data?.snapshotId===snapshotId?data.crumbs.map(n=>n.id):[])];setExpanded(old=>new Set([...old,...ids.map(id=>snapshotId+':'+id)]));new Set(ids).forEach(id=>loadFolders(snapshotId,id));},[active,tool,snapshotId,data?.node.id,refresh]);
  function travel(delta){const i=history.cursor+delta;if(i>=0&&i<history.entries.length)navigate(history.entries[i],false,i)}
  function folderRow(n,depth,scope){
   const root=depth===0,currentScope=scope.id===snapshotId,key=scope.id+':'+n.id,branch=folders[key];
+  const shownNode=pruneMovedNode(root&&branch?.node?branch.node:n,cleanupPaths,status?.isLocal);
   const expandable=n.directory&&(!branch||branch.total>0),isExpanded=expandable&&expanded.has(key);
   const Icon=root?(isDiskRoot(scope.root)?HardDrive:FolderOpen):n.directory?FolderOpen:File;
   const open=async()=>{if(root||n.directory)return selectRecord(scope.id,n);if(currentScope)setDialog({type:'detail',item:n});else if(await selectRecord(scope.id))setDialog({type:'detail',item:n});};
   return <React.Fragment key={key}>
   <div className={'storage-tree-row'+(currentScope&&nodeId===n.id?' active':'')} data-tree-node={currentScope?n.id:undefined} style={{paddingLeft:Math.min(depth,6)*10}}>
    {tr(expandable?<button className="storage-tree-toggle" aria-label={tr((isExpanded?'收起 ':'展开 ')+n.name)} aria-expanded={isExpanded} onClick={()=>{setExpanded(old=>{const next=new Set(old);isExpanded?next.delete(key):next.add(key);return next});if(!isExpanded)loadFolders(scope.id,n.id)}}>{tr(isExpanded?<ChevronDown size={13}/>:<ChevronRight size={13}/>)}</button>:<span className="storage-tree-toggle-spacer" aria-hidden="true"/>)}
-   <button type="button" className="storage-tree-folder" aria-current={currentScope&&nodeId===n.id?'true':undefined} onClick={open} title={n.path} aria-label={tr(root?scanRecordLabel(scope.root):(n.directory?'文件夹 ':'文件 ')+n.name)}><Icon size={17} aria-hidden="true"/><span className="control-label">{n.name}</span>{Number.isFinite(n.bytes)&&<small className="control-label">{tr(bytesText(n.bytes))}</small>}</button>
+   <button type="button" className="storage-tree-folder" aria-current={currentScope&&nodeId===n.id?'true':undefined} onClick={open} title={n.path} aria-label={tr(root?scanRecordLabel(scope.root):(n.directory?'文件夹 ':'文件 ')+n.name)}><Icon size={17} aria-hidden="true"/><span className="control-label">{n.name}</span>{Number.isFinite(shownNode.bytes)&&<small className="control-label">{tr(bytesText(shownNode.bytes))}</small>}</button>
   </div>
   {tr(isExpanded&&!branch&&folderLoading.has(key)&&<div className="storage-tree-loading" role="status">{t("正在读取…")}</div>)}
-  {tr(isExpanded&&branch?.items.filter(child=>!currentScope||!hiddenIds.has(child.id)).map(child=>folderRow(child,depth+1,scope)))}
+  {tr(isExpanded&&branch?.items.filter(child=>!(currentScope&&hiddenIds.has(child.id))&&!cleanupPaths.some(item=>item.path&&cleanupPathsOverlap(child.path,item.path,status?.isLocal,true))).map(child=>folderRow(child,depth+1,scope)))}
   {tr(isExpanded&&branch&&branch.total>branch.items.length&&<button className="storage-tree-more" onClick={()=>loadFolders(scope.id,n.id,true)}><span className="control-label">{t("显示更多…")}</span></button>)}
  </React.Fragment>}
 
@@ -219,6 +305,13 @@ function StorageWorkspace({deviceId,device,sample,samples,settings,active=true,o
   return entry.tiles;
  }
  const tiles=tilesFor(displayData),other=tiles.find(tile=>tile.aggregate);
+ useLayoutEffect(()=>{
+  const pending=cleanupMotion.current;if(!pending)return;
+  cleanupMotion.current=null;
+  if(pending.view!==viewKey||!content.current?.classList.contains('settled')||settings.reduced||preference)return;
+  const animations=animateStorageTiles(content.current,pending,tileAnimations.current);
+  for(const anim of animations){tileAnimations.current.add(anim);anim.finished.catch(()=>{}).finally(()=>tileAnimations.current.delete(anim));}
+ });
  function showFileList(){resetTransition();setHover(null);setOffset(0);setData(null);setLoading(true);setAggregateView({node:nodeId,snapshot:snapshotId,ids:tiles.filter(tile=>!tile.aggregate).map(tile=>tile.id)});setLayout('list')}
  function showMap(){resetTransition();setOffset(0);if(aggregate){setData(mapPages.current.get(snapshotId+':'+nodeId)||null);setAggregateView(null)}setLayout('map')}
  function mapTiles(items,decorative=false){return items.map(n=>{
@@ -253,38 +346,49 @@ function StorageWorkspace({deviceId,device,sample,samples,settings,active=true,o
   const eligible=items.filter(item=>!item.aggregate&&!hiddenIds.has(item.id));if(!eligible.length)return;
   const ids=eligible.map(item=>item.id),key=++optimisticSerial.current,rev=generation.current;
   setMenu(null);setHover(null);setSelected(new Set());setError('');
+  captureCleanupMotion(66);
   if(!settings.reduced&&!preference){
    const positions=tiles.filter(tile=>ids.includes(tile.id)).slice(0,10).map(tile=>{const rect=storageTileRect(tile);return {x:rect.x+rect.width/2,y:rect.y+rect.height/2,folder:tile.directory};});
-   if(positions.length){clearTimeout(puffTimer.current);setPuffs(positions.map((point,i)=>({...point,key:key+'-'+i})));puffTimer.current=setTimeout(()=>setPuffs([]),540);}
+   if(positions.length){clearTimeout(puffTimer.current);setPuffs(old=>[...old,...positions.map((point,i)=>({...point,key:key+'-'+i}))].slice(-20));puffTimer.current=setTimeout(()=>setPuffs([]),540);}
   }
-  setOptimistic(old=>[...old,{key,ids,snapshot:snapshotId}]);
+  setOptimistic(old=>[...old,{key,ids,items:eligible,snapshot:snapshotId}]);
   try{
    const task=await call('storage.trash',{snapshotId,ids});
-   if(rev===generation.current)setOptimistic(old=>old.map(entry=>entry.key===key?{...entry,job:task.id}:entry));
+   if(mounted.current){cleanupItems.current.set(task.id,eligible);setOptimistic(old=>old.map(entry=>entry.key===key?{...entry,job:task.id}:entry));}
    cleanupJobs.refresh();
-  }catch(e){if(rev===generation.current){setOptimistic(old=>old.filter(entry=>entry.key!==key));setError(e.message);}}
+  }catch(e){if(mounted.current){if(rev===generation.current){captureCleanupMotion();setError(e.message);}setOptimistic(old=>old.filter(entry=>entry.key!==key));}}
  }
  async function refreshTrash(){const rev=generation.current,entries=await call('storage.trash.list');if(rev!==generation.current)return;setTrash(entries);setRecycleSelection(old=>new Set([...old].filter(id=>entries.some(item=>item.id===id))))}
  async function showTrash(){await action(async()=>{await refreshTrash();setRecycleSelection(new Set());setDialog({type:'recycle'})})}
  async function changeTrash(actionName,items){
-  if(!items.length)return;
-  const rev=generation.current;setDialog(null);setRecycleSelection(new Set());setError('');
-  try{await call('storage.trash.'+actionName,{ids:items.map(item=>item.id),confirm:actionName==='delete'});cleanupJobs.refresh();}
-  catch(e){if(rev===generation.current)setError(e.message);}
+  if(!items.length||recycleAction)return;
+  const ids=items.map(item=>item.id),pending={name:actionName,ids};
+  setRecycleAction(pending);setDialog(actionName==='delete'?{type:'recycle'}:null);setRecycleSelection(new Set());setError('');setRecycleError('');
+  try{
+   const task=await call('storage.trash.'+actionName,{ids,confirm:actionName==='delete'});
+   if(mounted.current){
+    if(actionName==='restore')cleanupItems.current.set(task.id,items);
+    setRecycleAction(value=>value===pending?{...pending,job:task.id}:value);
+   }
+   cleanupJobs.refresh();
+  }catch(e){if(mounted.current){setRecycleAction(value=>value===pending?null:value);(actionName==='delete'?setRecycleError:setError)(e.message);}}
  }
  function toggleRecycleItem(id){setRecycleSelection(old=>{const next=new Set(old);next.has(id)?next.delete(id):next.add(id);return next;});}
  function selectAllRecycle(){setRecycleSelection(new Set(selectedTrash.length===selectableTrash.length?[]:selectableTrash.map(item=>item.id)));}
  const confirmTrash=(items,clear=false)=>setDialog({type:'delete',items,clear});
  function tooltip(e,n){const rect=e.currentTarget.getBoundingClientRect(),x=e.clientX||rect.left+rect.width/2,y=e.clientY||rect.top+rect.height/2;if(hoverId.current!==n.id||!tooltipNode.current){hoverId.current=n.id;setHover({n,x,y})}else{tooltipNode.current.style.left=Math.max(12,Math.min(x+14,innerWidth-312))+'px';tooltipNode.current.style.top=Math.max(12,Math.min(y+16,innerHeight-122))+'px'}}
  function itemMenu(e,n){e.preventDefault();setSelected(new Set([n.id]));setHover(null);setMenu({n,x:Math.min(e.clientX,innerWidth-230),y:Math.min(e.clientY,innerHeight-180)})}
- const scanWarnings=(snapshot?.partial&&(snapshot.entryLimitReached||snapshot.accessDenied>0||snapshot.skipped>0)&&<div className="storage-partial-note">{tr(snapshot.entryLimitReached&&<div>{t("已达到 ")}{tr(snapshot.entryLimit?`${snapshot.entryLimit.toLocaleString()} 项上限`:'扫描条目上限')}{t("，仅显示已扫描的部分。可按文件夹分别扫描。")}</div>)}{tr(snapshot.accessDenied>0&&<div>{tr(snapshot.accessDenied)}{t(" 个目录因权限不足无法读取。")}</div>)}{tr(snapshot.skipped>0&&<div>{t("另有 ")}{tr(snapshot.skipped)}{t(" 处路径、链接或系统目录未纳入统计。")}</div>)}</div>);
+ const scanWarnings=snapshot?.partial?[
+  snapshot.entryLimitReached?t("旧扫描达到条目上限，只显示已扫描的部分。"):null,
+  snapshot.accessDenied>0?t("{0} 个目录因权限不足无法读取。",[snapshot.accessDenied.toLocaleString(locale())]):null,
+  snapshot.skipped>0?t("{0} 处路径、链接或系统目录未纳入统计。",[snapshot.skipped.toLocaleString(locale())]):null,
+ ].filter(Boolean):[];
  const tableRows=()=> <><div className="storage-table-head" data-optical-anchor><span className="control-label">{t("文件 / 文件夹")}</span>{tool==='large'&&<span className="storage-file-path control-label">{t("路径")}</span>}<span className="control-label">{t("大小")}</span><span className="control-label">{t("修改时间")}</span></div>{tr(currentItems.map(n=><div data-optical-anchor data-ink-center className={'storage-file-row'+(selected.has(n.id)?' selected':'')} key={n.id} onContextMenu={e=>itemMenu(e,n)}><input type="checkbox" checked={selected.has(n.id)} aria-label={tr('选择 '+n.name)} onChange={()=>toggle(n)}/><button type="button" className="storage-file-name" onClick={()=>n.directory?navigate(n):setDialog({type:'detail',item:n})} title={n.path}>{tr(n.directory?<FolderOpen size={19}/>:<File size={19}/>)}<span className="control-label">{n.name}</span></button>{tool==='large'&&<span className="storage-file-path control-label" title={n.path}>{n.path}</span>}<span className="control-label">{tr(bytesText(n.bytes))}</span><time className="control-label">{tr(new Date(n.modified).toLocaleDateString(locale()))}</time></div>))}{tr(!currentItems.length&&!loading&&!isActiveTask(preparation)&&<Empty icon={FolderOpen} title={t("没有符合条件的文件")}/>)}</>;
- const table=()=> <div className={"storage-file-table"+(tool==='large'?' storage-large-table':'')}>{tr(aggregate&&<div className="storage-other-heading"><strong>{t("其他文件")}</strong><Button onClick={showMap}>{t("返回面积图")}</Button></div>)}<div className="storage-table-scroll">{tableRows()}</div><div className="storage-pagination" data-optical-anchor data-ink-center><span className="storage-result-count control-label">{tr(displayData?.total||0)}{t(" 项 · ")}{tr(bytesText(displayData?.bytes||0))}</span>{tr(scanWarnings)}<div className="storage-page-buttons" data-optical-anchor><Button disabled={offset===0} onClick={()=>setOffset(Math.max(0,offset-200))}>{t("上一页")}</Button><span className="control-label">{tr(Math.floor(offset/200)+1)}</span><Button disabled={offset+200>=(data?.total||0)} onClick={()=>setOffset(offset+200)}>{t("下一页")}</Button></div></div></div>;
+ const table=()=> <div className={"storage-file-table"+(tool==='large'?' storage-large-table':'')}>{tr(aggregate&&<div className="storage-other-heading"><strong>{t("其他文件")}</strong><Button onClick={showMap}>{t("返回面积图")}</Button></div>)}<div className="storage-table-scroll">{tableRows()}</div><div className="storage-pagination" data-optical-anchor data-ink-center><span className="storage-result-count control-label">{tr(displayData?.total||0)}{t(" 项 · ")}{tr(bytesText(displayData?.bytes||0))}</span>{tr(scanWarnings.length>0&&<Button className="storage-scan-info" title={t("扫描说明")} aria-label={t("扫描说明")} onClick={()=>setDialog({type:'scan-notes'})} icon={Info}>{t("扫描说明")}</Button>)}<div className="storage-page-buttons" data-optical-anchor><Button disabled={offset===0} onClick={()=>setOffset(Math.max(0,offset-200))}>{t("上一页")}</Button><span className="control-label">{tr(Math.floor(offset/200)+1)}</span><Button disabled={offset+200>=(data?.total||0)} onClick={()=>setOffset(offset+200)}>{t("下一页")}</Button></div></div></div>;
  return <section className="storage-tools" data-tool={tool||'monitor'} hidden={!active}>
  <div className="page-heading storage-tool-heading"><div><div className="eyebrow">{tr((device?.isLocal??(deviceId==='local'))?'本机':'SSH')}{device?.host&&' · '+device.host}</div><h1>{t("存储")}</h1></div></div>
  <ToolNavigation actions={tool&&<div className="storage-heading-actions" data-ink-center><Button disabled={busy} onClick={showTrash} icon={RotateCcw}>{t("回收区")}</Button><Button disabled={busy} onClick={()=>{setError('');setDialog({type:'scan'})}} icon={ScanLine}>{t("选择扫描范围")}</Button>{tr(snapshot?.root&&<Button disabled={busy||activeJob(job)} icon={ScanLine} title={tr(snapshot.root)} onClick={()=>scan(snapshot.root)}>{t("重新扫描")}</Button>)}</div>} label={t("存储页面")} items={[["monitor","运行监测"],["analysis","空间分析"],["large","大文件清理"]]} value={tool||'monitor'} onChange={next=>{if(next==='monitor'){resetTransition();setTool(null)}else{resetTransition();setTool(next);setNotice('')}}}>
  <div className="foundation-tool-view" data-tool-view={tool||'monitor'}>
- {tr(preparation&&['queued','running','failed'].includes(preparation.status)&&<div className="storage-inline-task" role="status"><ScanLine size={18}/><span>{tr(preparation.current)}{tr(preparation.enumerated>0?` · 已处理 ${preparation.enumerated.toLocaleString()} 项`:'')}{tr(preparation.status==='failed'?` · ${preparation.error}`:' · 可继续使用其他功能')}</span></div>)}
  {tr(!tool?<><StoragePage sample={sample||{}} samples={samples||[]}/>{tr(activeJob(job)&&<div className="storage-inline-task"><ScanLine size={18}/><span>{tr(states[job.status])}{t(" · 已发现 ")}{tr(job.enumerated.toLocaleString())}{t(" 项")}</span><Button onClick={()=>setTool('analysis')}>{t("查看")}</Button></div>)}</>:<>
  {tr(activeJob(job)||job?.status==='failed'||job?.status==='cancelled'?<div className="storage-scan-progress" role="status"><span><i className={activeJob(job)?'running':''}/>{tr(states[job.status])}{tr(job.scopeCount>1&&` · ${job.scopeIndex+1}/${job.scopeCount}`)}{tr(activeJob(job)&&` · ${job.enumerated.toLocaleString()} 项 · ${job.seconds} 秒`)}</span><span title={tr(job.current)}>{tr(job.error||job.current||(job.status==='cancelled'?'已保留上次完整结果':''))}</span><div>{tr(['enumerating','paused'].includes(job.status)&&<Button disabled={busy} onClick={()=>control(job.status==='paused'?'resume':'pause')}>{tr(job.status==='paused'?<Play size={16}/>:<Pause size={16}/>)} {tr(job.status==='paused'?'继续':'暂停')}</Button>)}{tr(activeJob(job)&&<Button disabled={busy} onClick={()=>control('cancel')}>{t("取消扫描")}</Button>)}</div>{tr(activeJob(job)&&<div className={'storage-scan-track '+job.status} role="progressbar" aria-label={tr(states[job.status])} aria-valuetext={tr(job.status==='aggregating'?'正在整理扫描结果':`已扫描 ${job.enumerated.toLocaleString()} 项，${bytesText(job.bytes||0)}`)}><b/></div>)}</div>:null)}
  {tr(snapshot&&<>
@@ -303,13 +407,13 @@ function StorageWorkspace({deviceId,device,sample,samples,settings,active=true,o
   </div>
   <div className="storage-explorer-actions">
    <Toolbar label={t("文件操作")} className="storage-file-actions"><Button disabled={busy||!selection.length} onClick={()=>copy()} icon={Copy}>{t("复制")}</Button><Button disabled={busy||!clipboard||tool==='large'} onClick={paste} icon={ClipboardPaste}>{t("粘贴")}</Button><span className="storage-action-divider"/><Button disabled={busy||!selection.length} onClick={()=>askTrash()} icon={Trash2}>{t("移入回收区")}</Button></Toolbar>
-   <div className="storage-view-controls"><span role="status">{tr(isActiveTask(preparation)?preparation.current:loading||navigating||switching?'正在读取…':selection.length?`已选择 ${selection.length} 项`:'')}</span>{tr(tool==='analysis'&&<div className="storage-layout-switch"><button aria-label={t("面积图")} aria-pressed={layout==='map'} onClick={showMap}><LayoutGrid size={18}/></button><button aria-label={t("文件列表")} aria-pressed={layout==='list'} onClick={()=>{resetTransition();setLayout('list')}}><List size={18}/></button></div>)}</div>
+   <div className="storage-view-controls"><span role="status">{tr(isActiveTask(preparation)&&!displayData?preparation.current:loading||navigating||switching?'正在读取…':selection.length?`已选择 ${selection.length} 项`:'')}</span>{tr(tool==='analysis'&&<div className="storage-layout-switch"><button aria-label={t("面积图")} aria-pressed={layout==='map'} onClick={showMap}><LayoutGrid size={18}/></button><button aria-label={t("文件列表")} aria-pressed={layout==='list'} onClick={()=>{resetTransition();setLayout('list')}}><List size={18}/></button></div>)}</div>
   </div>
   {tr(tool==='analysis'?<div ref={treeLayout} className={"storage-analysis-layout"+(treeAvailable<446?" storage-tree-narrow":"")} style={{'--storage-tree-width':visibleTreeWidth+'px'}}>
    <aside id={treeId} className="storage-folder-list" aria-label={t("文件夹目录树")}><div className="storage-folder-title">{t("文件与文件夹")}</div>{records.map(record=>folderRow({id:'0',directory:true,name:record.name,path:record.root,bytes:record.bytes},0,record))}</aside>
    <div className="storage-tree-separator" role="separator" tabIndex={0} aria-label={t("调整文件夹目录树宽度")} aria-orientation="vertical" aria-controls={treeId} aria-valuemin={treeBounds.min} aria-valuemax={treeBounds.max} aria-valuenow={Math.round(visibleTreeWidth)} aria-valuetext={tr(Math.round(visibleTreeWidth)+' 像素')} onPointerDown={beginTreeResize} onPointerMove={moveTreeResize} onPointerUp={releaseTreePointer} onPointerCancel={releaseTreePointer} onLostPointerCapture={releaseTreePointer} onKeyDown={keyTreeResize}/>
    <div className="storage-map-column">
-    {tr(layout==='map'?<><div ref={stage} className={'storage-map-stage'+(mapTransition?' animating':'')} aria-busy={Boolean(mapTransition||navigating)} onPointerLeave={()=>setHover(null)}>{tr(mapTransition?.direction==='tree'?<><div ref={content} className="storage-map-content storage-map-tree-in" aria-hidden="true">{tr(mapTiles(mapTransition.layouts.after,true))}</div><div className="storage-map-content storage-map-tree-out" aria-hidden="true">{tr(mapTiles(mapTransition.layouts.before,true))}</div></>:mapTransition?<><div ref={content} className="storage-map-content storage-map-underlay" aria-hidden="true" data-map-node={mapTransition.parent.node.id}>{tr(mapTiles(mapTransition.layouts.parent,true))}</div><div className="storage-map-shade" aria-hidden="true"/>{tr(portal(mapTransition.before,outPortal,'out'))}{tr(portal(mapTransition.after,inPortal,'in'))}</>:<div ref={content} className="storage-map-content settled" data-map-node={data?.node.id}>{tr(mapTiles(tiles))}{tr(puffs.map(puff=><div key={puff.key} className="storage-dash" aria-hidden="true" style={{left:puff.x,top:puff.y}}><div className="storage-dash-cloud"><i/><i/><i/><i/><b/><b/></div><span>{tr(puff.folder?<FolderOpen size={22}/>:<File size={22}/>)}</span></div>))}{tr(!tiles.length&&!loading&&!isActiveTask(preparation)&&<Empty icon={FolderOpen} title={t("此处没有可显示的文件")} description={t("尝试文件列表或调整搜索")}/>)}</div>)}</div></>:table())}
+    {tr(layout==='map'?<><div ref={stage} className={'storage-map-stage'+(mapTransition?' animating':'')} aria-busy={Boolean(mapTransition||navigating)} onPointerLeave={()=>setHover(null)}>{tr(mapTransition?.direction==='tree'?<><div ref={content} className="storage-map-content storage-map-tree-in" aria-hidden="true">{tr(mapTiles(mapTransition.layouts.after,true))}</div><div className="storage-map-content storage-map-tree-out" aria-hidden="true">{tr(mapTiles(mapTransition.layouts.before,true))}</div></>:mapTransition?<><div ref={content} className="storage-map-content storage-map-underlay" aria-hidden="true" data-map-node={mapTransition.parent.node.id}>{tr(mapTiles(mapTransition.layouts.parent,true))}</div><div className="storage-map-shade" aria-hidden="true"/>{tr(portal(mapTransition.before,outPortal,'out'))}{tr(portal(mapTransition.after,inPortal,'in'))}</>:<div ref={content} className="storage-map-content settled" data-map-node={data?.node.id}>{tr(mapTiles(tiles))}{tr(puffs.map(puff=><div key={puff.key} className="storage-dash" aria-hidden="true" style={{left:puff.x,top:puff.y}}><div className="storage-dash-cloud"><i/><i/><i/><i/><b/><b/></div><span>{tr(puff.folder?<FolderOpen size={22}/>:<File size={22}/>)}</span></div>))}{tr(!tiles.length&&!puffs.length&&!loading&&!isActiveTask(preparation)&&<Empty icon={FolderOpen} title={t("此处没有可显示的文件")} description={t("尝试文件列表或调整搜索")}/>)}</div>)}</div></>:table())}
    </div>
   </div>:<div className="storage-large-results">{tr(table())}</div>)}
  </section>
@@ -323,9 +427,12 @@ function StorageWorkspace({deviceId,device,sample,samples,settings,active=true,o
  {tr(hover&&!dialog&&!menu&&<div ref={tooltipNode} className="storage-tooltip" role="tooltip" style={{left:Math.max(12,Math.min(hover.x+14,innerWidth-312)),top:Math.max(12,Math.min(hover.y+16,innerHeight-122))}}><strong>{hover.n.name}</strong><span>{tr(bytesText(hover.n.bytes))} · {tr((hover.n.bytes/(data?.bytes||1)*100).toFixed(1))}%</span><small>{tr(hover.n.path||'查看文件列表以浏览其余项目')}</small></div>)}
  {tr(menu&&<div ref={contextRef} className="storage-context" role="menu" style={{left:menu.x,top:menu.y}}>{tr(status?.isLocal&&<button role="menuitem" onClick={()=>{const nodeId=menu.n.id;setMenu(null);action(()=>call('storage.reveal',{snapshotId,nodeId}))}}><FolderOpen size={17}/><span className="control-label">{t("在资源管理器中打开")}</span></button>)}<button role="menuitem" onClick={()=>copy([menu.n])}><Copy size={17}/><span className="control-label">{t("复制")}</span></button><button role="menuitem" disabled={!clipboard} onClick={()=>{setMenu(null);paste()}}><ClipboardPaste size={17}/><span className="control-label">{t("粘贴到当前文件夹")}</span></button><button role="menuitem" onClick={()=>askTrash([menu.n])}><Trash2 size={17}/><span className="control-label">{t("移入回收区")}</span></button><button role="menuitem" onClick={()=>{setDialog({type:'detail',item:menu.n});setMenu(null)}}><span className="control-label">{t("查看详情")}</span></button></div>)}
  {tr(dialog?.type==='scan'&&<StorageScanDialog deviceId={deviceId} initialPath={path} busy={busy} blocked={activeJob(job)} submitError={error} onClose={()=>setDialog(null)} onScan={scan}/>)}
+ {tr(dialog?.type==='scan-notes'&&<FormDialog title={t("扫描说明")} onClose={()=>setDialog(null)}><ul className="storage-scan-notes">{scanWarnings.map(message=><li key={message}>{message}</li>)}</ul><div className="dialog-actions"><Button onClick={()=>setDialog(null)}>{t("关闭")}</Button></div></FormDialog>)}
  {tr(dialog?.type==='copy'&&<FormDialog title={t("复制到当前文件夹？")} onClose={()=>!busy&&setDialog(null)}><p>{dialog.plan.names.join(', ')} · {tr(bytesText(dialog.plan.bytes))}</p><p>{t("同名文件将保留两份，不覆盖已有文件。")}</p><div className="dialog-actions"><Button disabled={busy} onClick={()=>{call('files.cancel',{id:dialog.plan.id});setDialog(null)}}>{t("取消")}</Button><Button tone="primary" disabled={busy} onClick={()=>action(async()=>{const result=await call('files.start',{id:dialog.plan.id,overwrite:false});setTransfer(result);setDialog(null);await refreshFileTransfers()})}>{t("开始复制")}</Button></div></FormDialog>)}
  {tr(dialog?.type==='recycle'&&<FormDialog title={t("AsterHub 回收区")} wide onClose={()=>setDialog(null)}>
-  <div className="storage-recycle-toolbar"><label className="native-setting-check"><input type="checkbox" checked={selectableTrash.length>0&&selectedTrash.length===selectableTrash.length} ref={el=>{if(el)el.indeterminate=selectedTrash.length>0&&selectedTrash.length<selectableTrash.length}} disabled={!selectableTrash.length} onChange={selectAllRecycle}/>{t("全选")}{tr(selectedTrash.length>0&&<span>{t(" · 已选 ")}{tr(selectedTrash.length)}{t(" 项")}</span>)}</label><Button disabled={!selectableTrash.length||recyclingIds.size>0} onClick={()=>confirmTrash(selectableTrash,true)} icon={Trash2}>{t("清空回收区")}</Button></div>
+  <div className="storage-recycle-toolbar"><label className="native-setting-check"><input type="checkbox" checked={selectableTrash.length>0&&selectedTrash.length===selectableTrash.length} ref={el=>{if(el)el.indeterminate=selectedTrash.length>0&&selectedTrash.length<selectableTrash.length}} disabled={!selectableTrash.length} onChange={selectAllRecycle}/>{t("全选")}{tr(selectedTrash.length>0&&<span className="storage-recycle-selection" aria-live="polite">{t(" · 已选 {0} 项 · {1}",[selectedTrash.length.toLocaleString(locale()),bytesText(selectedTrash.reduce((size,item)=>size+(Number.isFinite(item.bytes)?item.bytes:0),0))])}</span>)}</label><Button disabled={!selectableTrash.length||recyclingIds.size>0} onClick={()=>confirmTrash(selectableTrash,true)} icon={Trash2}>{t("清空回收区")}</Button></div>
+  {deleting&&<div className="storage-recycle-progress"><div className="storage-recycle-progress-title"><span>{deleteLabel}</span>{deleteProgress!==null&&<span>{Math.round(deleteProgress)}%</span>}</div><div className="task-center-progress" role="progressbar" aria-label={deleteLabel} aria-valuemin={0} aria-valuemax={100} aria-valuenow={deleteProgress===null?undefined:Math.round(deleteProgress)} data-indeterminate={deleteProgress===null}><i style={deleteProgress===null?undefined:{width:deleteProgress+'%'}}/></div></div>}
+  {recycleError&&<p className="storage-recycle-error" role="alert">{tr(recycleError)}</p>}
   <div className="storage-recycle-list">{tr(trash.map(n=><label key={n.id} className="storage-recycle-item" data-pending={recyclingIds.has(n.id)}><input type="checkbox" aria-label={tr('选择 '+n.name)} disabled={recyclingIds.has(n.id)} checked={recycleSelection.has(n.id)} onChange={()=>toggleRecycleItem(n.id)}/>{tr(n.directory?<FolderOpen size={17}/>:<File size={17}/>)}<span><strong title={n.name}>{n.name}</strong><small title={n.path}>{n.path}</small></span><small>{tr(recyclingIds.has(n.id)?'处理中':bytesText(n.bytes))}</small></label>))}{tr(!trash.length&&<p>{t("回收区为空")}</p>)}</div>
   <div className="dialog-actions"><Button onClick={()=>setDialog(null)}>{t("完成")}</Button><Button disabled={!selectedTrash.length} onClick={()=>changeTrash('restore',selectedTrash)} icon={RotateCcw}>{t("恢复所选")}</Button><Button tone="danger" disabled={!selectedTrash.length} onClick={()=>confirmTrash(selectedTrash)}>{t("删除所选")}</Button></div>
  </FormDialog>)}

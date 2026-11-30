@@ -27,9 +27,9 @@ public static class StoragePaths {
  }
 }
 
-// Bounded, immutable scan snapshots. UI reads only current children or paginated files.
+// Scan results are immutable. Small legacy graphs remain supported; new scans can stage rows on disk.
 public sealed class StorageNode {
- public string Id,Parent,Name;public bool Directory,Removed,Incomplete;public long Bytes;public DateTime Stamp;public int Count;
+ public string Id,Parent,Name;public bool Directory,Removed,Incomplete;public long Bytes,Count;public DateTime Stamp;
  string path;internal string LocalParentPath;List<string> children;
  public string Path{get{return LocalParentPath==null?path:System.IO.Path.Combine(LocalParentPath,Name);}set{path=value;LocalParentPath=null;}}
  internal void UseLocalParent(string parent){LocalParentPath=parent;path=null;}
@@ -39,31 +39,39 @@ public sealed class StorageNode {
 }
 public sealed class StorageSnapshot {
  internal static readonly object IndexFileGate=new object();
- public string Id,DeviceId,Root,Endpoint,Error="";public bool IsLocal,Partial;public DateTime Created;public readonly Dictionary<string,StorageNode> Nodes=new Dictionary<string,StorageNode>();public string[] Largest=new string[0];public int Skipped,AccessDenied,EntryLimit;public bool EntryLimitReached;
+ public string Id,DeviceId,Root,Endpoint,Error="";public bool IsLocal,Partial;public DateTime Created;public readonly Dictionary<string,StorageNode> Nodes=new Dictionary<string,StorageNode>();public string[] Largest=new string[0];public long Skipped,AccessDenied;public int EntryLimit;public bool EntryLimitReached;
  public static string EndpointFor(Server server){using(var sha=System.Security.Cryptography.SHA256.Create())return BitConverter.ToString(sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(server.IsLocal?"local":server.Host+":"+server.Port+":"+server.User)));}
  public StorageNode Node(string id){StorageNode n;if(!Nodes.TryGetValue(id??"0",out n)||n.Removed)throw new IOException("此项目已不在当前扫描结果中，请重新扫描");return n;}
  public StorageSnapshot MetadataOnly(){return new StorageSnapshot{Id=Id,DeviceId=DeviceId,Root=Root,Endpoint=Endpoint,IsLocal=IsLocal,Partial=Partial,Created=Created,Skipped=Skipped,AccessDenied=AccessDenied,EntryLimit=EntryLimit,EntryLimitReached=EntryLimitReached,Error=Error};}
- public void Aggregate(){foreach(var n in Nodes.Values.Where(x=>x.Directory)){n.Bytes=0;n.Count=0;}foreach(var n in Nodes.Values.OrderByDescending(x=>int.Parse(x.Id))){if(n.Removed)continue;StorageNode parent;if(n.Parent!=null&&Nodes.TryGetValue(n.Parent,out parent)){parent.Bytes+=n.Bytes;parent.Count+=n.Directory?n.Count:1;if(n.Incomplete)parent.Incomplete=true;}}foreach(var directory in Nodes.Values.Where(x=>x.Directory))directory.Children.Sort((a,b)=>{int order=Nodes[b].Bytes.CompareTo(Nodes[a].Bytes);return order!=0?order:StringComparer.Ordinal.Compare(a,b);});var files=Nodes.Values.Where(x=>!x.Directory&&!x.Removed).OrderByDescending(x=>x.Bytes);Largest=(IsLocal&&EntryLimit==VolumeEntryLimit?files.ThenBy(x=>x.LocalParentPath,StringComparer.Ordinal).ThenBy(x=>x.Name,StringComparer.Ordinal):files.ThenBy(x=>x.Path,StringComparer.Ordinal)).Select(x=>x.Id).ToArray();}
+ public void Aggregate(){foreach(var n in Nodes.Values.Where(x=>x.Directory)){n.Bytes=0;n.Count=0;}foreach(var n in Nodes.Values.OrderByDescending(x=>long.Parse(x.Id))){if(n.Removed)continue;StorageNode parent;if(n.Parent!=null&&Nodes.TryGetValue(n.Parent,out parent)){parent.Bytes+=n.Bytes;parent.Count+=n.Directory?n.Count:1;if(n.Incomplete)parent.Incomplete=true;}}foreach(var directory in Nodes.Values.Where(x=>x.Directory))directory.Children.Sort((a,b)=>{int order=Nodes[b].Bytes.CompareTo(Nodes[a].Bytes);return order!=0?order:StringComparer.Ordinal.Compare(a,b);});var files=Nodes.Values.Where(x=>!x.Directory&&!x.Removed).OrderByDescending(x=>x.Bytes);Largest=(IsLocal&&EntryLimit==LegacyVolumeEntryLimit?files.ThenBy(x=>x.LocalParentPath,StringComparer.Ordinal).ThenBy(x=>x.Name,StringComparer.Ordinal):files.ThenBy(x=>x.Path,StringComparer.Ordinal)).Select(x=>x.Id).ToArray();}
  // Keep the original JSON schema; newline framing lets large volume snapshots be read and written one node at a time.
  const int LegacyJsonLimit=160000000;
- internal const int VolumeEntryLimit=2500000;
+ // Read legacy snapshots with their recorded partial flags and ordering.
+ internal const int LegacyVolumeEntryLimit=2500000;
+ internal string StagedRows;
+ internal string StagedDirectory;
+ internal bool IsStaged{get{return StagedRows!=null;}}
+ internal static string SerializeNode(JavaScriptSerializer json,StorageNode n){
+  return json.Serialize(new{id=n.Id,parent=n.Parent,name=n.Name,path=n.Path,directory=n.Directory,bytes=n.Bytes,stamp=n.Stamp.ToString("o"),incomplete=n.Incomplete,count=n.Count});
+ }
  public void Save(string path,CancellationToken token=default(CancellationToken)){SaveAsync(path,token,null).GetAwaiter().GetResult();}
  internal async Task SaveAsync(string path,CancellationToken token,Func<Action,Task> publish){
-  var header=new{id=Id,deviceId=DeviceId,root=Root,endpoint=Endpoint,isLocal=IsLocal,created=Created.ToString("o"),partial=Partial,skipped=Skipped,accessDenied=AccessDenied,entryLimit=EntryLimit,entryLimitReached=EntryLimitReached,count=Node("0").Count};
+  var header=new{id=Id,deviceId=DeviceId,root=Root,endpoint=Endpoint,isLocal=IsLocal,created=Created.ToString("o"),partial=Partial,skipped=Skipped,accessDenied=AccessDenied,entryLimit=EntryLimit,entryLimitReached=EntryLimitReached,count=Node("0").Count,precounted=IsStaged};
   var json=new JavaScriptSerializer{RecursionLimit=20};string metadata=json.Serialize(header);
   Directory.CreateDirectory(System.IO.Path.GetDirectoryName(path));string temp=path+"."+Guid.NewGuid().ToString("N")+".tmp";
   try{
    using(var output=File.Create(temp))using(var zip=new GZipStream(output,CompressionLevel.Fastest))using(var writer=new StreamWriter(zip,new System.Text.UTF8Encoding(false),65536)){
     writer.NewLine="\n";writer.WriteLine("{");writer.Write(metadata.Substring(1,metadata.Length-2));writer.WriteLine(",");writer.WriteLine("\"nodes\":[");
     bool first=true;foreach(var n in Nodes.Values){if(n.Removed)continue;token.ThrowIfCancellationRequested();if(!first)writer.WriteLine(",");first=false;
-     writer.Write(json.Serialize(new{id=n.Id,parent=n.Parent,name=n.Name,path=n.Path,directory=n.Directory,bytes=n.Bytes,stamp=n.Stamp.ToString("o"),incomplete=n.Incomplete}));}
+     writer.Write(SerializeNode(json,n));}
+    if(IsStaged)using(var rows=new StreamReader(StagedRows)){string row;while((row=rows.ReadLine())!=null){token.ThrowIfCancellationRequested();writer.WriteLine(",");writer.Write(row);}}
     writer.WriteLine();writer.WriteLine("]}");
    }
    Action commit=()=>{lock(IndexFileGate){token.ThrowIfCancellationRequested();if(File.Exists(path))File.Replace(temp,path,null);else File.Move(temp,path);}};
    if(publish==null)commit();else await publish(commit).ConfigureAwait(false);
   }finally{if(File.Exists(temp))try{File.Delete(temp);}catch(IOException){}catch(UnauthorizedAccessException){}}
  }
- internal static StorageSnapshot ReadHeader(Dictionary<string,object> obj){return new StorageSnapshot{Endpoint=obj.ContainsKey("endpoint")?Convert.ToString(obj["endpoint"]):"",Id=Convert.ToString(obj["id"]),DeviceId=Convert.ToString(obj["deviceId"]),Root=Convert.ToString(obj["root"]),IsLocal=Convert.ToBoolean(obj["isLocal"]),Created=DateTime.Parse(Convert.ToString(obj["created"]),null,System.Globalization.DateTimeStyles.RoundtripKind),Partial=Convert.ToBoolean(obj["partial"]),Skipped=Convert.ToInt32(obj["skipped"]),AccessDenied=obj.ContainsKey("accessDenied")?Convert.ToInt32(obj["accessDenied"]):0,EntryLimit=obj.ContainsKey("entryLimit")?Convert.ToInt32(obj["entryLimit"]):0,EntryLimitReached=obj.ContainsKey("entryLimitReached")&&Convert.ToBoolean(obj["entryLimitReached"])};}
+ internal static StorageSnapshot ReadHeader(Dictionary<string,object> obj){return new StorageSnapshot{Endpoint=obj.ContainsKey("endpoint")?Convert.ToString(obj["endpoint"]):"",Id=Convert.ToString(obj["id"]),DeviceId=Convert.ToString(obj["deviceId"]),Root=Convert.ToString(obj["root"]),IsLocal=Convert.ToBoolean(obj["isLocal"]),Created=DateTime.Parse(Convert.ToString(obj["created"]),null,System.Globalization.DateTimeStyles.RoundtripKind),Partial=Convert.ToBoolean(obj["partial"]),Skipped=Convert.ToInt64(obj["skipped"]),AccessDenied=obj.ContainsKey("accessDenied")?Convert.ToInt64(obj["accessDenied"]):0,EntryLimit=obj.ContainsKey("entryLimit")?Convert.ToInt32(obj["entryLimit"]):0,EntryLimitReached=obj.ContainsKey("entryLimitReached")&&Convert.ToBoolean(obj["entryLimitReached"])};}
  void ReadNode(Dictionary<string,object> n){var node=new StorageNode{Id=Convert.ToString(n["id"]),Parent=n["parent"]==null?null:Convert.ToString(n["parent"]),Name=Convert.ToString(n["name"]),Path=Convert.ToString(n["path"]),Directory=Convert.ToBoolean(n["directory"]),Bytes=Convert.ToInt64(n["bytes"]),Stamp=DateTime.Parse(Convert.ToString(n["stamp"]),null,System.Globalization.DateTimeStyles.RoundtripKind),Incomplete=Convert.ToBoolean(n["incomplete"])};StorageNode parent;if(node.Parent!=null&&Nodes.TryGetValue(node.Parent,out parent)){node.Parent=parent.Id;if(IsLocal&&!node.Directory)node.UseLocalParent(parent.Path);}Nodes.Add(node.Id,node);}
  public static StorageSnapshot Load(string path){
   if(!File.Exists(path))return null;
@@ -76,7 +84,7 @@ public sealed class StorageSnapshot {
      if(string.IsNullOrEmpty(metadata)||!metadata.EndsWith(",",StringComparison.Ordinal)||reader.ReadLine()!="\"nodes\":[")return null;
      s=ReadHeader(json.Deserialize<Dictionary<string,object>>("{"+metadata.Substring(0,metadata.Length-1)+"}"));
      string line;while((line=reader.ReadLine())!=null&&line!="]}"){
-      if(s.Nodes.Count>VolumeEntryLimit)return null;if(line.EndsWith(",",StringComparison.Ordinal))line=line.Substring(0,line.Length-1);
+      if(line.EndsWith(",",StringComparison.Ordinal))line=line.Substring(0,line.Length-1);
       s.ReadNode(json.Deserialize<Dictionary<string,object>>(line));
      }
      if(line==null)return null;
@@ -95,7 +103,7 @@ public sealed class StorageSnapshot {
 }
 public sealed class StorageScanJob {
  public readonly object Gate=new object();public readonly CancellationTokenSource Cancel=new CancellationTokenSource();public readonly ManualResetEventSlim Resume=new ManualResetEventSlim(true);public readonly Stopwatch Clock=Stopwatch.StartNew();public readonly Server Device;public StorageSnapshot Result;
- public readonly string Id;readonly string[] Roots;public int ScopeIndex,ScopeCount;public string Status="queued",Current="",Error="";public int Enumerated,Skipped;public long Bytes;public Task Work;
+ public readonly string Id;readonly string[] Roots;public int ScopeIndex,ScopeCount;public string Status="queued",Current="",Error="";public long Enumerated,Skipped,Bytes;public Task Work;
  public StorageScanJob(Server device,string root,string[] roots=null){Roots=roots;ScopeCount=roots==null?1:roots.Length;if(roots!=null&&roots.Length>0)root=roots[0];Device=device.Copy();Result=new StorageSnapshot{Id=Guid.NewGuid().ToString("N"),DeviceId=DeviceRegistry.Id(device),Root=root,Endpoint=StorageSnapshot.EndpointFor(device),IsLocal=device.IsLocal,Created=DateTime.UtcNow};Id=Result.Id;}
  internal void ReleaseResult(){lock(Gate){if(Work!=null&&Work.IsCompleted&&Result.Nodes.Count>0)Result=Result.MetadataOnly();}}
  public object View(){lock(Gate)return new{id=Id,deviceId=Result.DeviceId,root=Result.Root,scopeIndex=ScopeIndex,scopeCount=ScopeCount,status=Roots!=null&&Status=="ready"&&Work!=null&&!Work.IsCompleted?"aggregating":Status,enumerated=Enumerated,skipped=Skipped,bytes=Bytes,current=Current,seconds=(int)Clock.Elapsed.TotalSeconds,error=Error,partial=Result.Partial};}
@@ -104,11 +112,97 @@ public sealed class StorageScanJob {
   var failures=new List<string>();for(int i=0;i<Roots.Length;i++){if(Cancel.IsCancellationRequested)break;lock(Gate){ScopeIndex=i;Status="queued";Error="";Enumerated=Skipped=0;Bytes=0;Result=new StorageSnapshot{Id=Guid.NewGuid().ToString("N"),DeviceId=DeviceRegistry.Id(Device),Root=Roots[i],Endpoint=StorageSnapshot.EndpointFor(Device),IsLocal=Device.IsLocal,Created=DateTime.UtcNow};}Clock.Start();await RunSingle(publish);if(Status=="cancelled")break;if(Status=="failed")failures.Add(Roots[i]+" · "+Error);}
   lock(Gate){if(Cancel.IsCancellationRequested)Status="cancelled";else if(failures.Count>0){Status="failed";Error=string.Join("；",failures);}}
  }
- async Task RunSingle(Func<StorageSnapshot,CancellationToken,Task> publish){try{lock(Gate)Status="enumerating";using(var connection=new FileConnection(Device)){await connection.Connect(Cancel.Token).ConfigureAwait(false);string root=StoragePaths.Resolve(Device.IsLocal,connection.Home,Result.Root);FileTransferCopy.SafePath(connection,root);if(!connection.IsDirectory(root))throw new IOException("请选择可读取的文件夹");Result.Root=root;var top=new StorageNode{Id="0",Name=System.IO.Path.GetFileName(root.TrimEnd('/','\\')),Path=root,Directory=true,Stamp=DateTime.UtcNow};if(string.IsNullOrEmpty(top.Name))top.Name=root;Result.Nodes.Add(top.Id,top);bool volume=Device.IsLocal&&string.Equals(root.TrimEnd('\\','/'),Path.GetPathRoot(root).TrimEnd('\\','/'),StringComparison.OrdinalIgnoreCase);Result.EntryLimit=volume?StorageSnapshot.VolumeEntryLimit:120000;var pending=new LinkedList<Tuple<StorageNode,int>>();pending.AddLast(Tuple.Create(top,0));int sequence=0;while(pending.Count>0){Cancel.Token.ThrowIfCancellationRequested();Resume.Wait(Cancel.Token);var next=pending.First.Value;pending.RemoveFirst();var parent=next.Item1;lock(Gate)Current=parent.Path;if(next.Item2>128){parent.Incomplete=true;Skipped++;continue;}
-    try{foreach(var entry in Device.IsLocal?LocalStorageScan.Enumerate(parent.Path,Cancel.Token):connection.Enumerate(parent.Path,Cancel.Token)){Cancel.Token.ThrowIfCancellationRequested();Resume.Wait(Cancel.Token);if(entry.IsLink||Excluded(entry.FullPath,entry.Name)){parent.Incomplete=true;Skipped++;continue;}if(sequence>=Result.EntryLimit){Result.Partial=true;Result.EntryLimitReached=true;parent.Incomplete=true;foreach(var unscanned in pending)unscanned.Item1.Incomplete=true;pending.Clear();break;}var node=new StorageNode{Id=(++sequence).ToString(),Parent=parent.Id,Name=entry.Name,Path=entry.FullPath,Directory=entry.IsDirectory,Bytes=entry.IsDirectory?0:entry.Size,Stamp=entry.Modified.ToUniversalTime()};if(volume&&!node.Directory)node.UseLocalParent(parent.Path);Result.Nodes.Add(node.Id,node);parent.Children.Add(node.Id);if(node.Directory){var entryToScan=Tuple.Create(node,next.Item2+1);if(volume)pending.AddLast(entryToScan);else pending.AddFirst(entryToScan);}lock(Gate){Enumerated++;if(!node.Directory)Bytes+=node.Bytes;}}
-    }catch(OperationCanceledException){throw;}catch(Exception ex){if(parent.Id=="0"||!connection.Connected)throw;parent.Incomplete=true;if(Device.IsLocal&&(ex is UnauthorizedAccessException||ex is System.Security.SecurityException||ex.HResult==unchecked((int)0x80070005)))Result.AccessDenied++;else lock(Gate)Skipped++;}}
+ // Explicit depth-first frames keep only active ancestors and OS enumerators in memory.
+ sealed class ScanFrame:IDisposable {
+  internal readonly StorageNode Node;
+  internal readonly IEnumerator<FileEntry> Entries;
+  internal ScanFrame(StorageNode node,IEnumerator<FileEntry> entries){Node=node;Entries=entries;}
+  public void Dispose(){Entries.Dispose();}
+ }
+ ScanFrame OpenFrame(StorageNode node,Func<string,CancellationToken,IEnumerable<FileEntry>> enumerate){
+  lock(Gate)Current=node.Path;
+  return new ScanFrame(node,enumerate(node.Path,Cancel.Token).GetEnumerator());
+ }
+ // The optional enumeration source is used only by the isolated scale regression.
+ internal Func<string,CancellationToken,IEnumerable<FileEntry>> ScanEntries{get;set;}
+ internal string StageBase{get;set;}
+ static bool WithinStaging(string path,string staging){
+  if(staging==null)return false;
+  string candidate=path.Replace('/','\\').TrimEnd('\\');string key=staging.Replace('/','\\').TrimEnd('\\');
+  return candidate.Equals(key,StringComparison.OrdinalIgnoreCase)||candidate.StartsWith(key+"\\",StringComparison.OrdinalIgnoreCase);
+ }
+ async Task RunSingle(Func<StorageSnapshot,CancellationToken,Task> publish){
+  string stagedFolder=null;
+  try{
+   lock(Gate)Status="enumerating";
+   using(var connection=new FileConnection(Device)){
+    await connection.Connect(Cancel.Token).ConfigureAwait(false);
+    string root=StoragePaths.Resolve(Device.IsLocal,connection.Home,Result.Root);
+    FileTransferCopy.SafePath(connection,root);
+    if(!connection.IsDirectory(root))throw new IOException("请选择可读取的文件夹");
+    var top=new StorageNode{Id="0",Name=System.IO.Path.GetFileName(root.TrimEnd('/','\\')),Path=root,Directory=true,Stamp=DateTime.UtcNow};
+    if(string.IsNullOrEmpty(top.Name))top.Name=root;
+    lock(Gate)Result.Root=root;
+    Result.Nodes.Add(top.Id,top);
+    var enumerate=ScanEntries??(Device.IsLocal?(Func<string,CancellationToken,IEnumerable<FileEntry>>)LocalStorageScan.Enumerate:connection.Enumerate);
+    if(publish!=null){
+     // All live scans publish snapshots; the RAM path is for standalone callers that retain a result object.
+     string staging=Path.GetFullPath(StageBase??Path.Combine(Path.GetTempPath(),"AsterHub.Storage.Staging"));
+     if(Device.IsLocal&&WithinStaging(root,staging))throw new IOException("不能扫描 AsterHub 的临时索引目录");
+     Directory.CreateDirectory(staging);
+     stagedFolder=Path.Combine(staging,Guid.NewGuid().ToString("N"));Directory.CreateDirectory(stagedFolder);
+     Result.StagedDirectory=staging;Result.StagedRows=Path.Combine(stagedFolder,"rows.ndjson");
+    }
+    using(var writer=Result.IsStaged?new StreamWriter(Result.StagedRows,false,new System.Text.UTF8Encoding(false),65536):null){
+     var json=writer==null?null:new JavaScriptSerializer{RecursionLimit=20};
+     var frames=new Stack<ScanFrame>();long sequence=0;
+     frames.Push(OpenFrame(top,enumerate));
+     try{
+      while(frames.Count>0){
+       Cancel.Token.ThrowIfCancellationRequested();Resume.Wait(Cancel.Token);
+       var frame=frames.Peek();var parent=frame.Node;FileEntry entry=null;
+       // Errors from the enumerator can make a subfolder partial. Disk staging errors must fail the scan.
+       try{if(frame.Entries.MoveNext())entry=frame.Entries.Current;}
+       catch(OperationCanceledException){throw;}
+       catch(Exception ex){
+        if(parent.Id=="0"||!connection.Connected)throw;
+        parent.Incomplete=true;
+        if(Device.IsLocal&&(ex is UnauthorizedAccessException||ex is System.Security.SecurityException||ex.HResult==unchecked((int)0x80070005)))Result.AccessDenied++;
+        else lock(Gate)Skipped++;
+       }
+       if(entry==null){
+        frames.Pop().Dispose();
+        if(frames.Count>0){
+         var ancestor=frames.Peek().Node;ancestor.Bytes+=parent.Bytes;ancestor.Count+=parent.Count;ancestor.Incomplete|=parent.Incomplete;
+         if(writer!=null)writer.WriteLine(StorageSnapshot.SerializeNode(json,parent));
+         lock(Gate)Current=ancestor.Path;
+        }
+        continue;
+       }
+       if(Device.IsLocal&&WithinStaging(entry.FullPath,Result.StagedDirectory))continue;
+       if(entry.IsLink||Excluded(entry.FullPath,entry.Name)){parent.Incomplete=true;lock(Gate)Skipped++;continue;}
+       var node=new StorageNode{Id=(++sequence).ToString(System.Globalization.CultureInfo.InvariantCulture),Parent=parent.Id,Name=entry.Name,Path=entry.FullPath,Directory=entry.IsDirectory,Bytes=entry.IsDirectory?0:entry.Size,Stamp=entry.Modified.ToUniversalTime()};
+       if(writer==null){Result.Nodes.Add(node.Id,node);parent.Children.Add(node.Id);}
+       lock(Gate){Enumerated++;if(!node.Directory)Bytes+=node.Bytes;}
+       if(node.Directory)frames.Push(OpenFrame(node,enumerate));
+       else{parent.Bytes+=node.Bytes;parent.Count++;if(writer!=null)writer.WriteLine(StorageSnapshot.SerializeNode(json,node));}
+      }
+     }finally{while(frames.Count>0)frames.Pop().Dispose();}
+    }
    }
-   Cancel.Token.ThrowIfCancellationRequested();lock(Gate)Status="aggregating";Result.Skipped=Skipped;Result.Partial=Result.Partial||Skipped>0||Result.AccessDenied>0;Result.Aggregate();if(publish!=null)await publish(Result,Cancel.Token).ConfigureAwait(false);lock(Gate){Status="ready";Current="";}
-  }catch(OperationCanceledException){lock(Gate){Status="cancelled";Current="";}}catch(Exception ex){lock(Gate){Status="failed";Error=ex.GetBaseException().Message;Current="";}}finally{Clock.Stop();lock(Gate){if(Status=="failed"||Status=="cancelled")Result=Result.MetadataOnly();}}}
- public static bool Excluded(string path,string name){if(name.Equals(".asterhub-trash",StringComparison.OrdinalIgnoreCase)||name.Equals("$RECYCLE.BIN",StringComparison.OrdinalIgnoreCase)||name.Equals("System Volume Information",StringComparison.OrdinalIgnoreCase))return true;string p=path.Replace('\\','/').TrimEnd('/');return new[]{"/proc","/sys","/dev","/run"}.Any(x=>p==x||p.StartsWith(x+"/",StringComparison.Ordinal));}
+   Cancel.Token.ThrowIfCancellationRequested();
+   lock(Gate){Status="aggregating";Result.Skipped=Skipped;Result.Partial=Skipped>0||Result.AccessDenied>0;}
+   if(!Result.IsStaged)Result.Aggregate();
+   if(publish!=null)await publish(Result,Cancel.Token).ConfigureAwait(false);
+   lock(Gate){Status="ready";Current="";}
+  }catch(OperationCanceledException){lock(Gate){Status="cancelled";Current="";}}
+   catch(Exception ex){lock(Gate){Status="failed";Error=ex.GetBaseException().Message;Current="";}}
+  finally{
+   Clock.Stop();
+   if(stagedFolder!=null){try{File.Delete(Path.Combine(stagedFolder,"rows.ndjson"));Directory.Delete(stagedFolder,false);}catch(IOException){}catch(UnauthorizedAccessException){}}
+   lock(Gate){if(Status=="failed"||Status=="cancelled"||Result.IsStaged)Result=Result.MetadataOnly();}
+  }
+ }
+ static readonly string[] SystemDirectories={"/proc","/sys","/dev","/run"};
+ public static bool Excluded(string path,string name){if(name.Equals(".asterhub-trash",StringComparison.OrdinalIgnoreCase)||name.Equals("$RECYCLE.BIN",StringComparison.OrdinalIgnoreCase)||name.Equals("System Volume Information",StringComparison.OrdinalIgnoreCase))return true;string p=path.Replace('\\','/').TrimEnd('/');foreach(string system in SystemDirectories)if(p==system||(p.Length>system.Length&&p[system.Length]=='/'&&p.StartsWith(system,StringComparison.Ordinal)))return true;return false;}
 }

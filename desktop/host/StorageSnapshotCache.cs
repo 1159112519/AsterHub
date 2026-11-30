@@ -21,7 +21,7 @@ internal sealed class StorageSnapshotCache {
 }
 internal sealed class StorageSummaryRemoval {internal string Path;internal long Bytes;internal bool Directory;}
 internal sealed class StorageSnapshotSummary {
- internal StorageSnapshot Metadata;internal long Bytes;internal int? Count;
+ internal StorageSnapshot Metadata;internal long Bytes;internal long? Count;
  internal long FileLength,FileStamp;
  internal object View(){var s=Metadata;return new{id=s.Id,root=s.Root,created=s.Created.ToString("o"),partial=s.Partial,skipped=s.Skipped,accessDenied=s.AccessDenied,entryLimit=s.EntryLimit,entryLimitReached=s.EntryLimitReached,bytes=Bytes,count=Count};}
  internal StorageSnapshotSummary Overlay(IEnumerable<StorageSummaryRemoval> removed){
@@ -29,7 +29,7 @@ internal sealed class StorageSnapshotSummary {
   var comparison=Metadata.IsLocal?StringComparison.OrdinalIgnoreCase:StringComparison.Ordinal;
   Func<string,string> key=p=>(Metadata.IsLocal?(p??"").Replace('\\','/'):(p??"")).TrimEnd('/');string root=key(Metadata.Root);
   var paths=removed.Select(x=>new{Key=key(x.Path),Entry=x}).GroupBy(x=>x.Key,Metadata.IsLocal?StringComparer.OrdinalIgnoreCase:StringComparer.Ordinal).Select(x=>x.First()).Where(x=>x.Key.Length>0&&(x.Key.Equals(root,comparison)||x.Key.StartsWith(root+"/",comparison)||root.StartsWith(x.Key+"/",comparison))).ToArray();
-  foreach(var x in paths){if(x.Key.Equals(root,comparison)||root.StartsWith(x.Key+"/",comparison)){result.Bytes=0;result.Count=0;return result;}if(paths.Any(y=>y.Key.Length<x.Key.Length&&x.Key.StartsWith(y.Key+"/",comparison)))continue;result.Bytes=Math.Max(0,result.Bytes-Math.Max(0,x.Entry.Bytes));result.Count=x.Entry.Directory?null:result.Count.HasValue?(int?)Math.Max(0,result.Count.Value-1):null;}
+  foreach(var x in paths){if(x.Key.Equals(root,comparison)||root.StartsWith(x.Key+"/",comparison)){result.Bytes=0;result.Count=0;return result;}if(paths.Any(y=>y.Key.Length<x.Key.Length&&x.Key.StartsWith(y.Key+"/",comparison)))continue;result.Bytes=Math.Max(0,result.Bytes-Math.Max(0,x.Entry.Bytes));result.Count=x.Entry.Directory?null:result.Count.HasValue?(long?)Math.Max(0,result.Count.Value-1):null;}
   return result;
  }
  internal static StorageSnapshotSummary From(StorageSnapshot s){var n=s.Node("0");return new StorageSnapshotSummary{Metadata=s.MetadataOnly(),Bytes=n.Bytes,Count=n.Count};}
@@ -46,7 +46,7 @@ internal sealed class StorageSnapshotSummary {
      var header=json.Deserialize<Dictionary<string,object>>("{"+line.Substring(0,line.Length-1)+"}");var metadata=StorageSnapshot.ReadHeader(header);
      line=reader.ReadLine();if(line==null)return null;if(line.EndsWith(",",StringComparison.Ordinal))line=line.Substring(0,line.Length-1);
      var root=json.Deserialize<Dictionary<string,object>>(line);if(Convert.ToString(root["id"])!="0")return null;
-     var result=new StorageSnapshotSummary{Metadata=metadata,Bytes=Convert.ToInt64(root["bytes"]),Count=header.ContainsKey("count")?(int?)Convert.ToInt32(header["count"]):null};result.Stamp(path);return result;
+     var result=new StorageSnapshotSummary{Metadata=metadata,Bytes=Convert.ToInt64(root["bytes"]),Count=header.ContainsKey("count")?(long?)Convert.ToInt64(header["count"]):null};result.Stamp(path);return result;
     }
    }
    // Historical single-JSON files keep their existing reader, once per file revision.

@@ -54,42 +54,54 @@ internal sealed class StoragePagedIndex:IDisposable {
  static void RememberValidated(string path,string revision=null){
   revision=revision??IndexRevision(path);lock(verifyGate){if(verified.Count>=64&&!verified.ContainsKey(path))verified.Remove(verified.Keys.First());verified[path]=revision;}
  }
- sealed class DirectoryCount {internal long Parent;internal int Count;internal bool Defined;}
+ sealed class DirectoryCount {internal long Parent;internal long Count;internal bool Defined;}
  static void Build(string source,string target,long length,long stamp,CancellationToken token,Action<long,string> progress){
-  var json=new JavaScriptSerializer{RecursionLimit=20};var directories=new Dictionary<long,DirectoryCount>();
+  var json=new JavaScriptSerializer{RecursionLimit=20};
   using(var db=new PageSql(target,token))using(var input=File.OpenRead(source))using(var zip=new GZipStream(input,CompressionMode.Decompress))using(var reader=new StreamReader(zip)){
-   if(reader.ReadLine()!="{")throw new IOException("扫描索引格式不受支持");string line=reader.ReadLine();if(line==null||!line.EndsWith(",",StringComparison.Ordinal)||reader.ReadLine()!="\"nodes\":[")throw new IOException("扫描索引头无效");string header="{"+line.Substring(0,line.Length-1)+"}";var metadata=StorageSnapshot.ReadHeader(json.Deserialize<Dictionary<string,object>>(header));
+   if(reader.ReadLine()!="{")throw new IOException("扫描索引格式不受支持");string line=reader.ReadLine();if(line==null||!line.EndsWith(",",StringComparison.Ordinal)||reader.ReadLine()!="\"nodes\":[")throw new IOException("扫描索引头无效");string header="{"+line.Substring(0,line.Length-1)+"}";var fields=json.Deserialize<Dictionary<string,object>>(header);var metadata=StorageSnapshot.ReadHeader(fields);
+   object storedCounts;bool precounted=fields.TryGetValue("precounted",out storedCounts)&&Convert.ToBoolean(storedCounts);var directories=precounted?null:new Dictionary<long,DirectoryCount>();
    db.Exec("PRAGMA journal_mode=OFF;PRAGMA synchronous=OFF;BEGIN;CREATE TABLE meta(id INTEGER PRIMARY KEY,version INTEGER,source_length INTEGER,source_stamp INTEGER,header TEXT,overlay TEXT);CREATE TABLE nodes(id TEXT PRIMARY KEY,parent TEXT,name TEXT,path TEXT,path_key TEXT,directory INTEGER,bytes INTEGER,base_bytes INTEGER,stamp TEXT,ticks INTEGER,incomplete INTEGER,count INTEGER DEFAULT 0,base_count INTEGER DEFAULT 0,removed INTEGER DEFAULT 0,kind TEXT);");
    using(var meta=db.Prepare("INSERT INTO meta VALUES(1,3,?,?,?,'')")){meta.Bind(1,length);meta.Bind(2,stamp);meta.Bind(3,header);meta.Done();}
-   bool ended=false;int rows=0;
-   using(var insert=db.Prepare("INSERT INTO nodes(id,parent,name,path,path_key,directory,bytes,base_bytes,stamp,ticks,incomplete,kind) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)")){
-    while((line=reader.ReadLine())!=null){token.ThrowIfCancellationRequested();if(line=="]}"){ended=true;break;}if(line.EndsWith(",",StringComparison.Ordinal))line=line.Substring(0,line.Length-1);if(line.Length==0)continue;var v=json.Deserialize<Dictionary<string,object>>(line);string id=Convert.ToString(v["id"]),parent=v["parent"]==null?null:Convert.ToString(v["parent"]),name=Convert.ToString(v["name"]),path=Convert.ToString(v["path"]);bool directory=Convert.ToBoolean(v["directory"]);long bytes=Convert.ToInt64(v["bytes"]);var date=DateTime.Parse(Convert.ToString(v["stamp"]),null,System.Globalization.DateTimeStyles.RoundtripKind);long numeric=long.Parse(id);DirectoryCount count;
-     if(directory){if(!directories.TryGetValue(numeric,out count))directories.Add(numeric,count=new DirectoryCount());count.Parent=parent==null?-1:long.Parse(parent);count.Defined=true;}
-     else if(parent!=null){long key=long.Parse(parent);if(!directories.TryGetValue(key,out count))directories.Add(key,count=new DirectoryCount());count.Count++;}
+   bool ended=false,hasRoot=false;long rows=0;
+   using(var insert=db.Prepare("INSERT INTO nodes(id,parent,name,path,path_key,directory,bytes,base_bytes,stamp,ticks,incomplete,kind,count,base_count) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)")){
+    while((line=reader.ReadLine())!=null){token.ThrowIfCancellationRequested();if(line=="]}"){ended=true;break;}if(line.EndsWith(",",StringComparison.Ordinal))line=line.Substring(0,line.Length-1);if(line.Length==0)continue;var v=json.Deserialize<Dictionary<string,object>>(line);string id=Convert.ToString(v["id"]),parent=v["parent"]==null?null:Convert.ToString(v["parent"]),name=Convert.ToString(v["name"]),path=Convert.ToString(v["path"]);bool directory=Convert.ToBoolean(v["directory"]);long bytes=Convert.ToInt64(v["bytes"]);var date=DateTime.Parse(Convert.ToString(v["stamp"]),null,System.Globalization.DateTimeStyles.RoundtripKind);long numeric=long.Parse(id);if(numeric==0&&directory&&parent==null)hasRoot=true;
+     long storedCount=precounted?Convert.ToInt64(v["count"]):0;
+     if(!precounted){DirectoryCount count;
+      if(directory){if(!directories.TryGetValue(numeric,out count))directories.Add(numeric,count=new DirectoryCount());count.Parent=parent==null?-1:long.Parse(parent);count.Defined=true;}
+      else if(parent!=null){long key=long.Parse(parent);if(!directories.TryGetValue(key,out count))directories.Add(key,count=new DirectoryCount());count.Count++;}
+     }
 
-     insert.Bind(1,id);insert.Bind(2,parent);insert.Bind(3,name);insert.Bind(4,directory?path:null);insert.Bind(5,directory?PathKey(path,metadata.IsLocal):null);insert.Bind(6,directory?1:0);insert.Bind(7,bytes);insert.Bind(8,bytes);insert.Bind(9,date.ToString("o"));insert.Bind(10,date.ToUniversalTime().Ticks);insert.Bind(11,Convert.ToBoolean(v["incomplete"])?1:0);insert.Bind(12,Kind(name,directory));insert.Done();insert.Reset();rows++;if(progress!=null&&rows%4096==0)progress(rows,"正在构建索引");
+     insert.Bind(1,id);insert.Bind(2,parent);insert.Bind(3,name);insert.Bind(4,directory?path:null);insert.Bind(5,directory?PathKey(path,metadata.IsLocal):null);insert.Bind(6,directory?1:0);insert.Bind(7,bytes);insert.Bind(8,bytes);insert.Bind(9,date.ToString("o"));insert.Bind(10,date.ToUniversalTime().Ticks);insert.Bind(11,Convert.ToBoolean(v["incomplete"])?1:0);insert.Bind(12,Kind(name,directory));insert.Bind(13,storedCount);insert.Bind(14,storedCount);insert.Done();insert.Reset();rows++;if(progress!=null&&rows%4096==0)progress(rows,"正在构建索引");
     }
    }
-   if(!ended||rows==0||!directories.ContainsKey(0))throw new IOException("扫描索引未完整写入");
+   if(!ended||!hasRoot)throw new IOException("扫描索引未完整写入");
+   if(!precounted){
    foreach(var item in directories.OrderByDescending(x=>x.Key)){token.ThrowIfCancellationRequested();if(!item.Value.Defined)throw new IOException("扫描索引目录不完整");DirectoryCount parent;if(item.Value.Parent>=0&&directories.TryGetValue(item.Value.Parent,out parent))parent.Count+=item.Value.Count;}
    using(var update=db.Prepare("UPDATE nodes SET count=?,base_count=? WHERE id=?"))foreach(var item in directories){token.ThrowIfCancellationRequested();update.Bind(1,item.Value.Count);update.Bind(2,item.Value.Count);update.Bind(3,item.Key.ToString());update.Done();update.Reset();}
+   }
    if(progress!=null)progress(rows,"正在整理查询目录");token.ThrowIfCancellationRequested();db.Exec("CREATE INDEX children ON nodes(parent,removed,bytes DESC,id);CREATE INDEX paths ON nodes(path_key) WHERE directory=1;CREATE INDEX largest ON nodes(directory,removed,bytes DESC);COMMIT;");
   }
  }
  internal static string PathKey(string path,bool local){string p=(local?(path??"").Replace('\\','/'):(path??"")).TrimEnd('/');return local?p.ToUpperInvariant():p;}
  internal static string Kind(string name,bool directory){if(directory)return "folder";string ext=System.IO.Path.GetExtension(name).ToLowerInvariant();if(new[]{".zip",".7z",".tar",".gz",".rar",".xz"}.Contains(ext))return "archive";if(new[]{".pt",".pth",".onnx",".safetensors",".ckpt",".bin"}.Contains(ext))return "model";if(new[]{".mp4",".mkv",".mov",".png",".jpg",".jpeg",".webp"}.Contains(ext))return "media";if(new[]{".db",".sqlite",".sqlite3",".mdb",".mdf",".log"}.Contains(ext))return "data";return "file";}
- StorageNode Read(PageSql.Statement q){return new StorageNode{Id=q.Text(0),Parent=q.Text(1),Name=q.Text(2),Path=q.Text(3),Directory=q.Int64(4)!=0,Bytes=q.Int64(5),Stamp=DateTime.Parse(q.Text(6),null,System.Globalization.DateTimeStyles.RoundtripKind),Incomplete=q.Int64(7)!=0,Count=(int)q.Int64(8)};}
+ StorageNode Read(PageSql.Statement q){return new StorageNode{Id=q.Text(0),Parent=q.Text(1),Name=q.Text(2),Path=q.Text(3),Directory=q.Int64(4)!=0,Bytes=q.Int64(5),Stamp=DateTime.Parse(q.Text(6),null,System.Globalization.DateTimeStyles.RoundtripKind),Incomplete=q.Int64(7)!=0,Count=q.Int64(8)};}
  internal StorageNode DirectoryAt(string path){string normalized=StoragePaths.Resolve(Metadata.IsLocal,Metadata.Root,path);using(var q=db.Prepare("SELECT "+Columns+FromNodes+"WHERE n.directory=1 AND n.path_key=? AND n.removed=0")){q.Bind(1,PathKey(normalized,Metadata.IsLocal));if(!q.Row())throw new IOException("此目录不在扫描记录中");return Read(q);}}
  internal StorageNode Node(string id){using(var q=db.Prepare("SELECT "+Columns+FromNodes+"WHERE n.id=? AND n.removed=0")){q.Bind(1,id??"0");if(!q.Row())throw new IOException("此项目已不在当前扫描结果中，请重新扫描");return Read(q);}}
  internal void ApplyRemoved(IEnumerable<StorageSummaryRemoval> entries,CancellationToken token){
-  var paths=entries.Select(x=>PathKey(x.Path,Metadata.IsLocal)).Distinct(StringComparer.Ordinal).OrderBy(x=>x,StringComparer.Ordinal).ToArray();string version=new JavaScriptSerializer().Serialize(paths);using(var q=db.Prepare("SELECT overlay FROM meta WHERE id=1"))if(q.Row()&&q.Text(0)==version)return;
+  var paths=entries.Select(x=>PathKey(x.Path,Metadata.IsLocal)).Distinct(StringComparer.Ordinal).OrderBy(x=>x,StringComparer.Ordinal).ToArray();
+  var json=new JavaScriptSerializer();string version=json.Serialize(paths),previous="";
+  using(var q=db.Prepare("SELECT overlay FROM meta WHERE id=1"))if(q.Row())previous=q.Text(0);
+  if(previous==version)return;
+  var before=new HashSet<string>(string.IsNullOrEmpty(previous)?new string[0]:json.Deserialize<string[]>(previous),StringComparer.Ordinal);
+  var after=new HashSet<string>(paths,StringComparer.Ordinal);
+  bool additionsOnly=before.IsSubsetOf(after);
   db.Exec("BEGIN;");try{
-   db.Exec("UPDATE nodes SET removed=0,bytes=base_bytes,count=base_count WHERE removed<>0 OR bytes<>base_bytes OR count<>base_count;");
-   foreach(string path in paths){token.ThrowIfCancellationRequested();StorageNode node=null;using(var q=db.Prepare("SELECT "+Columns+FromNodes+"WHERE n.directory=1 AND n.path_key=? AND n.removed=0")){q.Bind(1,path);if(q.Row())node=Read(q);}
+   if(!additionsOnly)db.Exec("UPDATE nodes SET removed=0,bytes=base_bytes,count=base_count WHERE removed<>0 OR bytes<>base_bytes OR count<>base_count;");
+   foreach(string path in paths){if(additionsOnly&&before.Contains(path))continue;token.ThrowIfCancellationRequested();StorageNode node=null;using(var q=db.Prepare("SELECT "+Columns+FromNodes+"WHERE n.directory=1 AND n.path_key=? AND n.removed=0")){q.Bind(1,path);if(q.Row())node=Read(q);}
     if(node==null){int cut=path.LastIndexOf('/');if(cut>=0)using(var q=db.Prepare("SELECT "+Columns+FromNodes+"WHERE p.directory=1 AND p.path_key=? AND n.name COLLATE "+(Metadata.IsLocal?"AH_IGNORECASE":"AH_ORDINAL")+"=? AND n.removed=0")){q.Bind(1,path.Substring(0,cut));q.Bind(2,path.Substring(cut+1));if(q.Row())node=Read(q);}}
     if(node==null||node.Parent==null)continue;
     // A file stores only its parent and name. Only directories store full paths.
-    if(node.Directory){string prefix=path+"/";using(var q=db.Prepare("UPDATE nodes SET removed=1 WHERE directory=1 AND (path_key=? OR (path_key>=? AND path_key<?))")){q.Bind(1,path);q.Bind(2,prefix);q.Bind(3,path+"0");q.Done();}db.Exec("UPDATE nodes SET removed=1 WHERE removed=0 AND parent IN(SELECT id FROM nodes WHERE directory=1 AND removed=1);");}
+    if(node.Directory){string prefix=path+"/";using(var q=db.Prepare("UPDATE nodes SET removed=1 WHERE directory=1 AND (path_key=? OR (path_key>=? AND path_key<?))")){q.Bind(1,path);q.Bind(2,prefix);q.Bind(3,path+"0");q.Done();}using(var q=db.Prepare("UPDATE nodes SET removed=1 WHERE directory=0 AND removed=0 AND parent IN(SELECT id FROM nodes WHERE directory=1 AND (path_key=? OR (path_key>=? AND path_key<?)))")){q.Bind(1,path);q.Bind(2,prefix);q.Bind(3,path+"0");q.Done();}}
     else using(var q=db.Prepare("UPDATE nodes SET removed=1 WHERE id=?")){q.Bind(1,node.Id);q.Done();}
     string parent=node.Parent;while(parent!=null){var ancestor=Node(parent);using(var q=db.Prepare("UPDATE nodes SET bytes=MAX(0,bytes-?),count=MAX(0,count-?) WHERE id=?")){q.Bind(1,node.Bytes);q.Bind(2,node.Directory?node.Count:1);q.Bind(3,parent);q.Done();}parent=ancestor.Parent;}
    }
@@ -99,11 +111,11 @@ internal sealed class StoragePagedIndex:IDisposable {
  }
  internal object Query(Dictionary<string,object> p,CancellationToken token){
   Func<string,string,string> text=(key,fallback)=>p.ContainsKey(key)?Convert.ToString(p[key]):fallback;
-  bool large=text("mode","")=="large",folders=text("foldersOnly","").Equals("true",StringComparison.OrdinalIgnoreCase);string query=text("query","").Trim(),kind=text("kind","");int offset,days;long min;int.TryParse(text("offset","0"),out offset);offset=Math.Max(0,offset);int.TryParse(text("olderThanDays","0"),out days);days=Math.Max(0,Math.Min(36500,days));long.TryParse(text("minBytes","0"),out min);var node=Node(text("nodeId","0"));
+  bool large=text("mode","")=="large",folders=text("foldersOnly","").Equals("true",StringComparison.OrdinalIgnoreCase);string query=text("query","").Trim(),kind=text("kind","");int days;long offset,min;long.TryParse(text("offset","0"),out offset);offset=Math.Max(0,offset);int.TryParse(text("olderThanDays","0"),out days);days=Math.Max(0,Math.Min(36500,days));long.TryParse(text("minBytes","0"),out min);var node=Node(text("nodeId","0"));
   var values=new List<object>();string where="n.removed=0 AND "+(large?"n.directory=0":"n.parent=?");if(!large)values.Add(node.Id);where+=" AND n.bytes>=?";values.Add(min);if(folders)where+=" AND n.directory=1";if(days>0){where+=" AND n.ticks<?";values.Add(DateTime.UtcNow.AddDays(-days).Ticks);}if(kind.Length>0){where+=" AND n.kind=?";values.Add(kind);}if(query.Length>0){where+=" AND (AH_CONTAINS(n.name,?)";values.Add(query);if(large){where+=" OR AH_CONTAINS("+FilePathSql+",?)";values.Add(query);}where+=")";}
   object raw;var excluded=p.TryGetValue("excludeIds",out raw)?raw as IEnumerable:null;if(excluded!=null&&!(excluded is string)){var ids=excluded.Cast<object>().OfType<string>().Distinct(StringComparer.Ordinal).Take(64).ToArray();if(ids.Length>0){where+=" AND n.id NOT IN("+string.Join(",",ids.Select(x=>"?"))+")";values.AddRange(ids);}}
-  int total;long bytes;using(var q=db.Prepare("SELECT COUNT(*),COALESCE(SUM(n.bytes),0)"+(large&&query.Length>0?FromNodes:" FROM nodes n ")+"WHERE "+where)){q.BindAll(values);token.ThrowIfCancellationRequested();q.Row();total=(int)q.Int64(0);bytes=q.Int64(1);}
-  string order=large?(Metadata.IsLocal&&Metadata.EntryLimit==StorageSnapshot.VolumeEntryLimit?"n.bytes DESC,p.path COLLATE AH_ORDINAL,n.name COLLATE AH_ORDINAL":"n.bytes DESC,("+FilePathSql+") COLLATE AH_ORDINAL"):"n.bytes DESC,n.id";var page=new List<StorageNode>(200);using(var q=db.Prepare("SELECT "+Columns+FromNodes+"WHERE "+where+" ORDER BY "+order+" LIMIT 200 OFFSET ?")){q.BindAll(values);q.Bind(values.Count+1,offset);while(q.Row()){token.ThrowIfCancellationRequested();page.Add(Read(q));}}
+  long total,bytes;using(var q=db.Prepare("SELECT COUNT(*),COALESCE(SUM(n.bytes),0)"+(large&&query.Length>0?FromNodes:" FROM nodes n ")+"WHERE "+where)){q.BindAll(values);token.ThrowIfCancellationRequested();q.Row();total=q.Int64(0);bytes=q.Int64(1);}
+  string order=large?(Metadata.IsLocal&&Metadata.EntryLimit==StorageSnapshot.LegacyVolumeEntryLimit?"n.bytes DESC,p.path COLLATE AH_ORDINAL,n.name COLLATE AH_ORDINAL":"n.bytes DESC,("+FilePathSql+") COLLATE AH_ORDINAL"):"n.bytes DESC,n.id";var page=new List<StorageNode>(200);using(var q=db.Prepare("SELECT "+Columns+FromNodes+"WHERE "+where+" ORDER BY "+order+" LIMIT 200 OFFSET ?")){q.BindAll(values);q.Bind(values.Count+1,offset);while(q.Row()){token.ThrowIfCancellationRequested();page.Add(Read(q));}}
   var crumbs=new List<object>();StorageNode cursor=node;var seen=new HashSet<string>();while(cursor!=null){if(!seen.Add(cursor.Id))throw new IOException("扫描目录层级无效");crumbs.Insert(0,cursor.View());cursor=cursor.Parent==null?null:Node(cursor.Parent);}
   return new{snapshotId=Metadata.Id,node=node.View(),crumbs=crumbs.ToArray(),total=total,bytes=bytes,offset=offset,limit=200,items=page.Select(n=>new{id=n.Id,parent=n.Parent,name=n.Name,path=n.Path,directory=n.Directory,bytes=n.Bytes,modified=n.Stamp.ToString("o"),count=n.Count,kind=Kind(n.Name,n.Directory),incomplete=n.Incomplete}).ToArray(),partial=Metadata.Partial,skipped=Metadata.Skipped};
  }

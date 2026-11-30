@@ -12,5 +12,6 @@ $argsBuild+=Join-Path $PSScriptRoot 'StoragePagedTests.cs'
 & (Join-Path $framework 'csc.exe') @argsBuild
 if($LASTEXITCODE -ne 0){throw 'Paged index compile failed'}
 foreach($name in @('AsterHub.Core.dll','AsterHub.Storage.dll','AsterHub.Platform.Windows.dll')){Copy-Item -LiteralPath (Join-Path $appRoot ('app/modules/'+$name)) -Destination $EvidenceRoot -Force}
+Get-ChildItem -LiteralPath (Join-Path $appRoot 'runtime/managed') -Filter *.dll | Copy-Item -Destination $EvidenceRoot -Force
 & $exe | Tee-Object -FilePath (Join-Path $EvidenceRoot 'paged-index.txt')
 if($LASTEXITCODE -ne 0){throw 'Paged index regression failed'}

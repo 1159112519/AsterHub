@@ -17,5 +17,14 @@ public sealed class StorageScopeStore {
  public void Activate(string device,string path){lock(gate){string folder=DeviceFolder(device);Directory.CreateDirectory(folder);string pointer=Path.Combine(folder,"active.txt");if(path==LegacyFile(device)){if(File.Exists(pointer))File.Delete(pointer);return;}if(Path.GetDirectoryName(Path.GetFullPath(path))!=Path.GetFullPath(folder)||!File.Exists(path))throw new IOException("扫描记录不存在");string temp=pointer+".tmp";File.WriteAllText(temp,Path.GetFileName(path));if(File.Exists(pointer))File.Replace(temp,pointer,null);else File.Move(temp,pointer);}}
  internal StorageSnapshotSummary Summary(string path){lock(gate){StorageSnapshotSummary value;if(!summaries.TryGetValue(path,out value)||!value.Matches(path)){value=StorageSnapshotSummary.Read(path);if(value==null)summaries.Remove(path);else summaries[path]=value;}return value;}}
  public string[] Records(string device,string endpoint){lock(gate){string folder=DeviceFolder(device);var files=Directory.Exists(folder)?Directory.GetFiles(folder,"*.json.gz").ToList():new List<string>();string legacy=LegacyFile(device);if(File.Exists(legacy))files.Add(legacy);return files.Select(path=>new{Path=path,Summary=Summary(path)}).Where(x=>x.Summary!=null&&x.Summary.Metadata.DeviceId==device&&x.Summary.Metadata.Endpoint==endpoint).OrderByDescending(x=>x.Summary.Metadata.Created).GroupBy(x=>ScopeFile(x.Summary.Metadata),StringComparer.Ordinal).Select(group=>group.First().Path).ToArray();}}
+ // Only a verified, complete replacement for exactly the same scope can retire a legacy pair.
+ internal bool RetireSupersededLegacy(string device,string endpoint,string replacement,System.Threading.CancellationToken token){lock(gate){
+  string legacy=LegacyFile(device);if(replacement==legacy||ActiveFile(device)==legacy||!File.Exists(legacy))return false;
+  var old=Summary(legacy);var current=Summary(replacement);
+  if(old==null||current==null||old.Metadata.DeviceId!=device||current.Metadata.DeviceId!=device||old.Metadata.Endpoint!=endpoint||current.Metadata.Endpoint!=endpoint||current.Metadata.Partial||current.Metadata.EntryLimitReached||current.Metadata.Created<=old.Metadata.Created||ScopeFile(old.Metadata)!=replacement||ScopeFile(current.Metadata)!=replacement)return false;
+  if(!StoragePagedIndex.IsCurrent(replacement,token))return false;
+  token.ThrowIfCancellationRequested();
+  File.Delete(legacy);summaries.Remove(legacy);File.Delete(legacy+".pages.sqlite");return true;
+ }}
  public string Find(string device,string endpoint,string id){return Records(device,endpoint).FirstOrDefault(path=>Summary(path).Metadata.Id==id);}
 }

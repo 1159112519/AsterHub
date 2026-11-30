@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {buildTaskGroups, countPendingTasks} from './task-center-model.js';
+import {buildTaskGroups,countPendingTasks,cleanupJobProgress,taskDetails} from './task-center-model.js';
 
 test('lists tasks for every device, including completed jobs, without treating them as pending',()=>{
  const groups=buildTaskGroups({state:'ready',latest:'0.4.2.4',ready:true},[
@@ -60,4 +60,23 @@ test('category changes retain real task identity, action payloads and pending-up
  assert.equal(filterTaskGroups(groups,'done')[0].jobs[0],finished);
  assert.deepEqual(groups[0].jobs,[active,finished]);
  assert.deepEqual(filterTaskGroups([{kind:'scan',jobs:[{status:'running'}]}],'done'),[]);
+});
+
+
+test('background index and unchanged scan location do not expose duplicate details',()=>{
+ assert.deepEqual(taskDetails('scan',{kind:'index',status:'running',root:'C:/',current:'正在构建索引'}),[]);
+ assert.deepEqual(taskDetails('scan',{status:'enumerating',root:'C:/',current:'C:/'}),[]);
+ assert.deepEqual(taskDetails('scan',{status:'enumerating',root:'C:/',current:'C:/projects'}),['C:/projects']);
+ assert.deepEqual(taskDetails('transfer',{status:'running',names:['project'],current:'project'}),[]);
+ assert.deepEqual(taskDetails('transfer',{status:'running',names:['project'],current:'output.bin'}),['output.bin']);
+});
+
+test('permanent-deletion progress advances inside a single selected folder and remains below completion',()=>{
+ const job={status:'running',action:'delete',total:1,done:0};
+ assert.equal(cleanupJobProgress({...job,phase:'checking'}),null);
+ assert.equal(cleanupJobProgress({...job,phase:'deleting',innerDone:0,innerTotal:100}),0);
+ assert.equal(cleanupJobProgress({...job,phase:'deleting',innerDone:53,innerTotal:100}),53);
+ assert.equal(cleanupJobProgress({...job,phase:'deleting',innerDone:100,innerTotal:100}),99);
+ assert.equal(cleanupJobProgress({...job,total:2,done:1,phase:'checking'}),50);
+ assert.equal(cleanupJobProgress({...job,status:'partial',done:1}),null);
 });
