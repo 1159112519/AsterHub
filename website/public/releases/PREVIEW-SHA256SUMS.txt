@@ -1,1 +1,1 @@
-efe0a2a037285bdf0f4d92e86306b0485143d2662cae7e7184217ee8782fed33  AsterHub-Setup-0.4.3.13.exe
+e487aa3e6f350b657a73dad50ea1637e650da6f30f3fdfb02c4f56304e0af9c2  AsterHub-Setup-0.5.0.exe
