@@ -5,7 +5,7 @@ import {useWorkspaceState} from '../foundation/use-workspace-state.js';
 import React,{useRef,useState,useLayoutEffect,useEffect,useMemo} from 'react';
 import {createPortal} from 'react-dom';
 import {Cpu,Microchip,MemoryStick,Network,HardDrive,ArrowDown,ArrowUp,ArrowUpRight,X,Activity,Monitor} from 'lucide-react';
-import {Chart,NumberValue,Meter,IconButton,Sparkline,Button} from '../components';
+import {Chart,NumberValue,Meter,IconButton,Sparkline,Button,SectionTitle} from '../components';
 import {ThemedSelect} from '../themed-select';
 import {liftFromSource,returnToSource,moveSurface} from '../motion';
 import {FrequencyValue} from './FrequencyValue';
@@ -35,9 +35,15 @@ export function HostSummary({sample,name}) {useLocale();
  const status=sample.stale?'更新已暂停':sample.unavailable?'正在连接':'正在持续记录';
  return <div className="overview-host-status" role="status"><span className={'host-status-dot '+(sample.stale?'paused':sample.unavailable?'waiting':'live')}/><div><strong>{tr(name||'当前设备')}</strong><span>{tr(status)}</span></div><span className="overview-sample-time">{tr(sample.time?'最近采样 '+new Date(sample.time).toLocaleTimeString(locale(),{hour12:false}):'连接后显示实时读数')}</span></div>;
 }
-export function HardwareInventory({sample}) {useLocale();
+export function HardwareInventory({sample,compact=false}) {useLocale();
  const h=sample.hardware||{},v=storageSummary(sample),gpuNames=[...new Set(sample.gpus.map(g=>g.name).filter(Boolean))];
  const fields=[['CPU',h.CpuModel||'正在读取',(h.PhysicalCores??'—')+' 核 / '+(h.SystemThreads??(sample.cores.length||'—'))+' 线程'],['内存',sample.memTotal==null?'正在读取':sample.memTotal.toFixed(1)+' GiB',memorySpec(h.MemoryModules)],['GPU',gpuNames.join(' / ')||'尚无显卡信息',sample.gpus.length?sample.gpus.length+' 张 · '+(gpuSummary(sample).total?.toFixed(1)??'—')+' GiB 显存':''],['存储',bytes(v.total),(v.count||'—')+' 个存储卷'],['系统',h.OperatingSystem||'正在读取','']];
+ if(compact){
+  const net=sample.network?.Interfaces?.filter(i=>i.Name).slice(0,2)||[];
+  const items=fields.map(([label,value,note],i)=>[label,value,note,[Cpu,MemoryStick,Microchip,HardDrive,Monitor][i],['cpu','memory','gpu','storage','system'][i]]);
+  if(net.length)items.push(['网络',net.map(n=>n.Name).join(' · '),net[0].Description&&net[0].Description!==net[0].Name?net[0].Description:'',Network,'network']);
+  return <section className="overview-hardware" aria-label={t('设备配置')}><SectionTitle>{t('设备配置')}</SectionTitle><dl>{items.map(([label,value,note,Icon,key])=><div key={key}><dt><span className="overview-hardware-icon" data-resource={key}><Icon size={16} aria-hidden="true"/></span><span className="overview-hardware-label">{tr(label)}</span></dt><dd title={tr(value)}>{tr(value)}{note&&<small title={tr(note)}>{tr(note)}</small>}</dd></div>)}</dl></section>;
+ }
  return <section className="overview-inventory" aria-label={t("设备配置")}><h2>{t("设备配置")}</h2><dl>{tr(fields.map(([label,value,note])=><div key={label}><dt>{tr(label)}</dt><dd title={tr(value)}>{tr(value)}{note&&<small>{tr(note)}</small>}</dd></div>))}</dl></section>;
 }
 export function MemoryDetails({sample}) {useLocale();

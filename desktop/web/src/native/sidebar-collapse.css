@@ -62,3 +62,21 @@ html[data-window-glass=on] .native-workbench .topbar{background:color-mix(in srg
 html[data-window-glass=on],html[data-window-glass=on] :is(body,#root){background:transparent}
 
 .native-workbench .device-picker-controls input:focus-visible{outline:0;box-shadow:none}
+
+/* The input and placeholder use the same line box; the visible placeholder
+   also consumes the shared measured glyph correction. */
+.device-picker-controls label{height:34px;font:400 14px/20px var(--font-interface)}
+.device-picker-controls label>svg{flex:none}
+.device-search-field{position:relative;min-width:0;flex:1;display:grid;align-items:center}
+.native-workbench .device-picker-controls .device-search-field input{height:32px;padding:0;min-width:0;color:var(--text);grid-area:1/1}
+.device-search-field .device-search-placeholder{grid-area:1/1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;pointer-events:none}
+/* All three crumbs share the same line box and optically centered label,
+   regardless of whether the crumb is a link, a trigger or current text. */
+.native-workbench .topbar .topbar-left{display:flex;align-items:center;min-width:0;gap:6px}
+.native-workbench .topbar-device-switch{display:flex;align-items:center;min-width:0;flex:0 1 auto;margin-inline-start:-7px}
+.native-workbench .topbar .topbar-left .top-crumb{display:inline-flex;align-items:center;gap:9px;height:32px;min-height:32px;min-width:0;max-width:100%;padding:0 7px;margin:0;border:0;border-radius:6px;background:transparent;color:var(--text);font:500 15px/20px var(--font-interface);white-space:nowrap}
+.top-crumb>svg{flex:none}
+.top-crumb>.control-label{display:block;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.native-workbench .topbar .topbar-left button.top-crumb{cursor:pointer;transition:background-color var(--motion-feedback,.14s) var(--ease)}
+.native-workbench .topbar .topbar-left button.top-crumb:is(:hover,[aria-expanded=true]){background:var(--hover)}
+.native-workbench .topbar .topbar-left button.top-crumb:focus-visible{outline:2px solid var(--green);outline-offset:-2px}

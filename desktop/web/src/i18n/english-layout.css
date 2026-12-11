@@ -6,8 +6,6 @@
 :lang(en) .native-preferences-layout>nav button{min-width:0}
 :lang(en) .native-preferences-body .native-setting-check{height:auto;min-height:32px}
 :lang(en) .native-setting-help{overflow-wrap:break-word}
-:lang(en) .foundation-tool-navigation{flex-wrap:wrap}
-:lang(en) .foundation-tool-navigation>button{min-width:0}
 :lang(en) .native-workbench .page-heading{flex-wrap:wrap;row-gap:16px}
 :lang(en) .native-workbench .section-title{flex-wrap:wrap;row-gap:10px}
 :lang(en) .native-workbench .sidebar .nav-item{min-width:0}

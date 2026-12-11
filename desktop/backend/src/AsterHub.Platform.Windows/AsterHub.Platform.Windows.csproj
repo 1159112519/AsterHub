@@ -43,7 +43,7 @@
     <Compile Include="HardwareInventory.cs" />
     <Compile Include="RemoteRecorderTransport.cs" />
     <Compile Include="ProcessMetadata.cs" /><Compile Include="Local.cs" />
-    <Compile Include="LocalGpu.cs" />
+    <Compile Include="LocalGpu.cs" /><Compile Include="OverviewSensors.cs" /><Compile Include="BatteryTelemetry.cs" />
     <Compile Include="ProcessActions.cs" />
     <Compile Include="Remote.cs" />
     <Compile Include="RemoteFiles.cs" />

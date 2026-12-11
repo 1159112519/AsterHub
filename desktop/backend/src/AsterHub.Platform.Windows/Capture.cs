@@ -7,7 +7,7 @@ public sealed class DeviceReading {
  public Server Device;public Metrics Metrics;public DateTime TimeUtc;public int Interval,IntervalMs;
 }
 public sealed class DeviceCapture : IDisposable {
- readonly LocalResourceProcesses resourceProcesses=new LocalResourceProcesses();
+ readonly LocalResourceProcesses resourceProcesses=new LocalResourceProcesses(); public IReadOnlyList<ResourceProcess> RecentLocalProcesses(){return resourceProcesses.Recent();} public ProgramSnapshot RecentPrograms(){return resourceProcesses.Programs();}
  sealed class State {public Server Device;public int Version,Interval;public bool Busy;public DateTime Due=DateTime.MinValue,Started;public DeviceReading Latest,Good;public int Failures;}
  readonly object gate=new object();readonly HashSet<string> inflight=new HashSet<string>();readonly Dictionary<string,State> states=new Dictionary<string,State>();readonly Func<Server,Metrics> collect;readonly Action<DeviceReading> received;readonly ArchiveService archive;readonly System.Threading.Timer timer;readonly int parallelism;int interval=5,running;bool stopping;
  public int DeviceCount{get{lock(gate)return states.Count;}}public int ConnectedCount{get{lock(gate)return states.Values.Count(x=>x.Latest!=null&&string.IsNullOrEmpty(x.Latest.Metrics.Error));}}public int FailedCount{get{lock(gate)return states.Values.Count(x=>x.Latest!=null&&!string.IsNullOrEmpty(x.Latest.Metrics.Error));}}public int RunningCount{get{lock(gate)return running;}}
@@ -36,39 +36,80 @@ public sealed class DeviceCapture : IDisposable {
  public void Dispose(){if(Stop())SshAuthentication.CloseMonitoring();}
 }
 
-// Full capture already runs on a worker. Record a bounded top list at most once
-// every ten seconds; a missing/racing process does not affect host telemetry.
+public sealed class ProgramReading {
+ public int Pid,Threads;public bool SameSession,SystemSession;
+ public string Identity,ParentIdentity,Name,Path,StartTicks,StartedUtc;
+ public double? Cpu,CpuSeconds;
+ public long? PrivateBytes,ResidentBytes;
+}
+public sealed class ProgramSnapshot {
+ public string TimeUtc;public int Total,Unavailable;
+ public List<ProgramReading> Processes;
+}
+// Keep one live catalog and the existing bounded archive. The UI never uses a
+// current row to fill a historical sample. Toolhelp supplies names even when a
+// limited process handle is denied; such rows cannot be grouped or acted upon.
 internal sealed class LocalResourceProcesses {
+ [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential,CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
+ struct Entry {public uint Size,Usage,Pid;public UIntPtr Heap;public uint Module,Threads,Parent;public int Priority;public uint Flags;[System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.ByValTStr,SizeConst=260)]public string Name;}
+ [System.Runtime.InteropServices.DllImport("kernel32.dll",SetLastError=true)]static extern IntPtr CreateToolhelp32Snapshot(uint flags,uint pid);
+ [System.Runtime.InteropServices.DllImport("kernel32.dll",ExactSpelling=true,CharSet=System.Runtime.InteropServices.CharSet.Unicode,SetLastError=true)]static extern bool Process32FirstW(IntPtr snapshot,ref Entry entry);
+ [System.Runtime.InteropServices.DllImport("kernel32.dll",ExactSpelling=true,CharSet=System.Runtime.InteropServices.CharSet.Unicode,SetLastError=true)]static extern bool Process32NextW(IntPtr snapshot,ref Entry entry);
+ [System.Runtime.InteropServices.DllImport("kernel32.dll")]static extern bool CloseHandle(IntPtr handle);
+ [System.Runtime.InteropServices.DllImport("kernel32.dll",SetLastError=true)]static extern bool ProcessIdToSessionId(uint id,out uint session);
+ static readonly uint ownSession=CurrentSession();
+ static uint CurrentSession(){using(var self=System.Diagnostics.Process.GetCurrentProcess())return (uint)self.SessionId;}
  readonly System.Diagnostics.Stopwatch clock=System.Diagnostics.Stopwatch.StartNew();
  double last=-10;
+ volatile Tuple<double,List<ResourceProcess>,ProgramSnapshot> latest;
  Dictionary<string,long> previous=new Dictionary<string,long>();
+ Dictionary<string,string> paths=new Dictionary<string,string>();
+ internal IReadOnlyList<ResourceProcess> Recent(){var data=latest;return data!=null&&clock.Elapsed.TotalSeconds-data.Item1<=135?data.Item2:null;}
+ internal ProgramSnapshot Programs(){var data=latest;return data!=null&&clock.Elapsed.TotalSeconds-data.Item1<=135?data.Item3:null;}
  internal List<ResourceProcess> Sample(){
   double now=clock.Elapsed.TotalSeconds,elapsed=now-last;if(elapsed<10)return null;
-  var next=new Dictionary<string,long>();var rows=new List<ResourceProcess>();
-  System.Diagnostics.Process[] processes;
-  try{processes=System.Diagnostics.Process.GetProcesses();}catch(System.ComponentModel.Win32Exception){return null;}
-  foreach(var process in processes)using(process){
-   int pid=process.Id;if(pid==0)continue;
-   using(var handle=ProcessMetadata.OpenRead(pid)){
-    long created,total,old;if(!ProcessMetadata.TryReadTimes(handle,out created,out total))continue;
-    string identity=pid+":"+DateTime.FromFileTimeUtc(created).Ticks;
-    double? cpu=elapsed<=130&&previous.TryGetValue(identity,out old)&&total>=old?(double?)Math.Min(100,(total-old)*100/TimeSpan.TicksPerSecond/elapsed/Math.Max(1,Environment.ProcessorCount)):null;
-    next[identity]=total;
-    long? working=ProcessMetadata.ReadWorkingSet(handle);
-    if(!working.HasValue&&!cpu.HasValue)continue;
-    string name=null;
-    try{name=process.ProcessName;}catch(System.ComponentModel.Win32Exception){}catch(InvalidOperationException){}
-    rows.Add(new ResourceProcess{Pid=pid,Name=name,Identity=identity,Cpu=cpu,ResidentBytes=working});
+  var time=DateTime.UtcNow;
+  var entries=new Dictionary<int,Entry>();
+  var table=CreateToolhelp32Snapshot(2,0);
+  if(table==new IntPtr(-1))return null;
+  try{
+   var entry=new Entry{Size=(uint)System.Runtime.InteropServices.Marshal.SizeOf(typeof(Entry))};
+   if(!Process32FirstW(table,ref entry))return null;
+   do{if(entry.Pid!=0)entries[(int)entry.Pid]=entry;}while(Process32NextW(table,ref entry));
+   if(System.Runtime.InteropServices.Marshal.GetLastWin32Error()!=18)return null;
+  }finally{CloseHandle(table);}
+  var next=new Dictionary<string,long>();var cached=new Dictionary<string,string>();
+  var creation=new Dictionary<int,long>();
+  var rows=new List<ProgramReading>(entries.Count);
+  var buffer=new System.Text.StringBuilder(512);
+  foreach(var pair in entries){
+   var e=pair.Value;var row=new ProgramReading{Pid=pair.Key,Name=e.Name,Threads=(int)e.Threads};rows.Add(row);uint session;if(ProcessIdToSessionId(e.Pid,out session)){row.SameSession=session==ownSession;row.SystemSession=session==0;}
+   using(var handle=ProcessMetadata.OpenRead(row.Pid)){
+    long started,total,old;if(!ProcessMetadata.TryReadTimes(handle,out started,out total))continue;
+    var date=DateTime.FromFileTimeUtc(started);
+    row.Identity=row.Pid+":"+date.Ticks;
+    row.StartTicks=started.ToString(System.Globalization.CultureInfo.InvariantCulture);
+    row.StartedUtc=date.ToString("o");
+    row.CpuSeconds=(double)total/TimeSpan.TicksPerSecond;
+    row.Cpu=elapsed<=130&&previous.TryGetValue(row.Identity,out old)&&total>=old?(double?)Math.Min(100,(total-old)*100/TimeSpan.TicksPerSecond/elapsed/Math.Max(1,Environment.ProcessorCount)):null;
+    next[row.Identity]=total;creation[row.Pid]=started;
+    ProcessMetadata.ReadMemory(handle,out row.ResidentBytes,out row.PrivateBytes);
+    string path;if(!paths.TryGetValue(row.Identity,out path))path=ProcessMetadata.ReadImage(handle,buffer);
+    row.Path=path;cached[row.Identity]=path;
    }
   }
-  previous=next;last=now;
-  var ranked=rows.Where(p=>p.ResidentBytes.HasValue).OrderByDescending(p=>p.ResidentBytes.Value).Take(32).Concat(rows.Where(p=>p.Cpu.HasValue).OrderByDescending(p=>p.Cpu.Value).Take(32)).GroupBy(p=>p.Identity).Select(g=>g.First()).ToList();
-  // Query paths only for retained rows and confirm creation time again in case the PID was reused.
-  var buffer=new System.Text.StringBuilder(512);
-  foreach(var row in ranked)using(var handle=ProcessMetadata.OpenRead(row.Pid)){
-   long created,cpu;
-   if(ProcessMetadata.TryReadTimes(handle,out created,out cpu)&&row.Identity==row.Pid+":"+DateTime.FromFileTimeUtc(created).Ticks)row.Path=ProcessMetadata.ReadImage(handle,buffer);
+  var byPid=rows.ToDictionary(p=>p.Pid);
+  foreach(var row in rows){
+   long child,parent;int parentPid=(int)entries[row.Pid].Parent;
+   if(parentPid!=row.Pid&&creation.TryGetValue(row.Pid,out child)&&creation.TryGetValue(parentPid,out parent)&&parent<child)
+    row.ParentIdentity=byPid[parentPid].Identity;
   }
+  previous=next;paths=cached;last=now;
+  var ranked=rows.Where(p=>p.Identity!=null&&p.ResidentBytes.HasValue).OrderByDescending(p=>p.ResidentBytes.Value).Take(32)
+   .Concat(rows.Where(p=>p.Identity!=null&&p.Cpu.HasValue).OrderByDescending(p=>p.Cpu.Value).Take(32))
+   .GroupBy(p=>p.Identity).Select(g=>g.First())
+   .Select(p=>new ResourceProcess{Pid=p.Pid,Name=System.IO.Path.GetFileNameWithoutExtension(p.Name),Identity=p.Identity,Path=p.Path,Cpu=p.Cpu,ResidentBytes=p.ResidentBytes}).ToList();
+  latest=Tuple.Create(now,ranked,new ProgramSnapshot{TimeUtc=time.ToString("o"),Total=rows.Count,Unavailable=rows.Count-creation.Count,Processes=rows});
   return ranked;
  }
 }

@@ -128,3 +128,8 @@
 @keyframes ev-range-join{from{opacity:0;clip-path:inset(0 0 0 100%);transform:none}to{opacity:1;clip-path:inset(0);transform:none}}
 @media(prefers-reduced-motion:reduce){.ev-chart-reveal .data-stroke,.ev-chart-reveal .data-area{animation:none}}
 [data-motion=reduced] .ev-chart-reveal .data-stroke,[data-motion=reduced] .ev-chart-reveal .data-area{animation:none}
+
+.ev-app-with-action{display:flex;align-items:center;min-width:0}
+.ev-app-with-action>.ev-app{min-width:0;flex:1}
+.ev-app-with-action>.icon-button{width:28px;height:28px;flex:none;margin-inline-end:5px;color:var(--muted)}
+.ev-app-with-action>.icon-button:hover{color:var(--danger)}

@@ -33,7 +33,7 @@ export function processes(metric,point,card){
   const g=cards.get(String(p.Gpu)),value=measured(p.Memory);
   if(!g||value==null||!p.IdentityToken)continue;
   const id=JSON.stringify([cardKey(g),String(p.Pid),p.IdentityToken]);
-  rows.set(id,{id,pid:p.Pid,name:String(p.Name??p.Pid).split(/[/\\]/).at(-1),path:p.Path||null,gpu:g.Index,cardId:cardKey(g),value:value/1024});
+  rows.set(id,{id,pid:p.Pid,name:String(p.Name??p.Pid).split(/[/\\]/).at(-1),path:p.Path||null,gpu:g.Index,cardId:cardKey(g),identity:p.IdentityToken,value:value/1024});
  }
  return [...rows.values()];
 }

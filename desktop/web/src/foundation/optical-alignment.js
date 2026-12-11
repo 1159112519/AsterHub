@@ -36,12 +36,13 @@ function baselineFromRange(text,css){
 }
 // Measure each real text run, including the fallback Chinese font and multiline labels.
 // The group is centered inside its control, never by changing the control's own position.
-export function textInkBounds(node,context){
+export function textInkBounds(node,context,referenceText){
  const walker=document.createTreeWalker(node,NodeFilter.SHOW_TEXT);let text,top=Infinity,bottom=-Infinity,referenceBaseline;
- while((text=walker.nextNode())){if(!text.textContent.trim()||text.parentElement.closest('svg,[aria-hidden=true]'))continue;
+ while((text=walker.nextNode())){if(!text.textContent.trim()||(text.parentElement.closest('svg,[aria-hidden=true]')&&!text.parentElement.hasAttribute('data-optical-text')))continue;
   const css=getComputedStyle(text.parentElement);if(css.visibility==='hidden'||css.display==='none')continue;
-  context.font=`${css.fontStyle} ${css.fontWeight} ${css.fontSize} ${css.fontFamily}`;const m=context.measureText(text.textContent);
-  const {actualBoundingBoxAscent,fontBoundingBoxAscent:fa,fontBoundingBoxDescent:fd}=m;if(![actualBoundingBoxAscent,m.actualBoundingBoxDescent,fa,fd].every(Number.isFinite))continue;const raster=glyphRasterBounds(text.textContent,css,m),a=raster?.a??actualBoundingBoxAscent,d=raster?.d??m.actualBoundingBoxDescent;
+  const glyphs=referenceText??text.textContent;
+  context.font=`${css.fontStyle} ${css.fontWeight} ${css.fontSize} ${css.fontFamily}`;const m=context.measureText(glyphs);
+  const {actualBoundingBoxAscent,fontBoundingBoxAscent:fa,fontBoundingBoxDescent:fd}=m;if(![actualBoundingBoxAscent,m.actualBoundingBoxDescent,fa,fd].every(Number.isFinite))continue;const raster=glyphRasterBounds(glyphs,css,m),a=raster?.a??actualBoundingBoxAscent,d=raster?.d??m.actualBoundingBoxDescent;
   const range=document.createRange();range.selectNodeContents(text);const fromRange=baselineFromRange(text.textContent,css);
   for(const box of range.getClientRects()){if(!box.width||!box.height)continue;const baseline=box.top+fromRange;if(referenceBaseline===undefined)referenceBaseline=baseline;top=Math.min(top,baseline-a);bottom=Math.max(bottom,baseline+d);}
  }
@@ -49,25 +50,32 @@ export function textInkBounds(node,context){
 }
 export function useOpticalAlignment(){useLayoutEffect(()=>{
  let alive=true;const queue=new Set(),context=document.createElement('canvas').getContext('2d');
- const measure=node=>{if(!node.isConnected||!context)return;const anchor=node.classList.contains('table-optical-label')?node.closest('th'):(node.closest('button,a,[role=option]')||node.closest('[data-optical-anchor]'));if(!anchor)return;const box=anchor.getBoundingClientRect();if(!box.width||!box.height)return;
-  const ink=textInkBounds(node,context);if(!ink)return;const current=parseFloat(getComputedStyle(node).top)||0;
+ const anchorSelector='[data-optical-anchor],button,a,[role=option]';
+ const measure=node=>{if(!node.isConnected||!context)return;const anchor=node.classList.contains('table-optical-label')?node.closest('th'):node.closest(anchorSelector);if(!anchor)return;const box=anchor.getBoundingClientRect();if(!box.width||!box.height)return;
+  // Tabs share a baseline. Center the script's cap/descender envelope so words
+  // with a descender don't pull their own baseline above neighboring labels.
+  const referenceText=node.classList.contains('tool-label')?(document.documentElement.lang==='en'?'Hgj':'监测'):undefined;
+  const ink=textInkBounds(node,context,referenceText);if(!ink)return;const current=parseFloat(getComputedStyle(node).top)||0;
   const navIcon=node.classList.contains('preferences-nav-label')?anchor.querySelector(':scope > svg')?.getBoundingClientRect():null;
   const offset=navIcon?.height?baselineCenteredOffset(ink,navIcon,current,window.devicePixelRatio||1):(node.classList.contains('path-address-label')||node.closest('[data-ink-center]'))?centeredInkOffset(ink,box,current,window.devicePixelRatio||1):baselineCenteredOffset(ink,box,current,window.devicePixelRatio||1),value=offset+'px';if(node.style.getPropertyValue('--label-optical-y')!==value)return [node,value];
  };
  const flush=()=>{if(!alive||!queue.size)return;const changes=[...queue].map(measure);queue.clear();for(const change of changes)if(change)change[0].style.setProperty('--label-optical-y',change[1]);};
  const own=node=>{const label=node?.closest?.(selectors);if(label)queue.add(label);};
  const collect=node=>{if(node.nodeType!==1||node.dataset?.opticalMeasure!==undefined)return;own(node);node.querySelectorAll(selectors).forEach(n=>queue.add(n));};
- const all=()=>{baselineCache.clear();rasterCache.clear();collect(document.body);flush();};
- document.fonts.ready.then(()=>alive&&all());document.fonts.addEventListener('loadingdone',all);
+ const all=()=>{collect(document.body);flush();};
+ const fontsChanged=()=>{baselineCache.clear();rasterCache.clear();all();};
+ document.fonts.ready.then(()=>alive&&fontsChanged());document.fonts.addEventListener('loadingdone',fontsChanged);
  // Mutation callbacks run before the browser paints new controls. A later animation frame visibly moves the text.
  const observer=new MutationObserver(changes=>{for(const c of changes){
   if(c.type==='childList'){if(c.addedNodes.length||c.removedNodes.length)own(c.target);for(const n of c.addedNodes)collect(n);}
   else if(c.type==='characterData')own(c.target.parentElement);
   else if(c.target===document.documentElement)all();
-  else if(c.target.matches(selectors)||c.target.closest('button,a,[role=option]'))collect(c.target);
+  else if(c.target.matches(selectors)||c.target.closest(anchorSelector))collect(c.target);
  }flush();});
- observer.observe(document.body,{childList:true,subtree:true,characterData:true,attributes:true,attributeFilter:['class']});
- observer.observe(document.documentElement,{attributes:true,attributeFilter:['data-theme','data-density']});
- collect(document.body);flush();window.addEventListener('resize',all);
- return()=>{alive=false;observer.disconnect();document.fonts.removeEventListener('loadingdone',all);window.removeEventListener('resize',all);queue.clear();};
+ observer.observe(document.body,{childList:true,subtree:true,characterData:true,attributes:true,attributeFilter:['class','aria-current','aria-pressed','aria-selected','disabled']});
+ observer.observe(document.documentElement,{attributes:true,attributeFilter:['data-theme','data-density','lang']});
+ let resizeFrame=0;
+ const resize=()=>{if(!resizeFrame)resizeFrame=requestAnimationFrame(()=>{resizeFrame=0;all()})};
+ collect(document.body);flush();window.addEventListener('resize',resize);
+ return()=>{alive=false;observer.disconnect();document.fonts.removeEventListener('loadingdone',fontsChanged);window.removeEventListener('resize',resize);cancelAnimationFrame(resizeFrame);queue.clear();};
 },[]);}

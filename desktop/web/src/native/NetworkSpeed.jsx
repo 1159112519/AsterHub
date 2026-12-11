@@ -1,3 +1,4 @@
+import {PulsePeripheral} from './PulsePages';
 import {t,tr,useLocale,locale} from '../i18n/index.js';
 import {RollingDigits,useResolvedNumberMotion} from '../RollingDigits';
 import {trafficCaps,trafficCapLabel,validTrafficCap,migrateTrafficCap,stageDurations,validStageSeconds,migrateStageSeconds} from './network-speed.js';
@@ -96,10 +97,10 @@ const request=(action,params,timeout=4000,signal)=>native.request(`networkSpeed.
 const dateText=value=>new Date(value).toLocaleString(locale(),{hour12:false});
 export function NetworkWorkspace(props){useLocale();
  const [view,setView]=useWorkspaceState(props.deviceId,'network-tool',()=>({tab:'monitor'}));
- const local=props.deviceId==='local',tab=view.tab==='analysis'||(local&&view.tab==='speed')?view.tab:'monitor';
- return <div className="network-workspace"><ToolNavigation label={t("网络工具")} items={[["monitor","运行监测"],...(local?[["speed","网络测速"]]:[]),["analysis","流量分析"]]} value={tab} onChange={tab=>setView({tab})}>{tr(tab==='speed'?<SpeedPanel/>:tab==='analysis'?<ResourceAnalysis key={props.deviceId} metric="network" deviceId={props.deviceId}/>:<NetworkPage {...props}/>)}</ToolNavigation></div>;
+ const tab=view.tab==='analysis'?'analysis':'monitor';
+ return <div className="network-workspace"><ToolNavigation label={t("网络工具")} items={[["monitor","运行监测"],["analysis","流量分析"]]} value={tab} onChange={tab=>setView({tab})}>{tab==='analysis'?<ResourceAnalysis key={props.deviceId} metric="network" deviceId={props.deviceId}/>:<NetworkPage {...props} summary={<PulsePeripheral summaryOnly metric="network" sample={props.sample} samples={props.samples}/>}/>}</ToolNavigation></div>;
 }
-function SpeedPanel(){useLocale();
+export function SpeedPanel(){useLocale();
  const [history,setHistory]=useState(()=>{const x=read(historyKey,[]);return Array.isArray(x)?x.filter(r=>r?.samples?.down&&r?.samples?.up&&r?.id&&r?.at):[]});
  const [data,setData]=useState(()=>history[0]??EMPTY),[phase,setPhase]=useState(()=>history.length?'done':'idle'),[elapsed,setElapsed]=useState(()=>history[0]?.elapsed??null);
  const [error,setError]=useState(''),[dialog,setDialog]=useState(''),[days,setDays]=useState('7'),[cutoff,setCutoff]=useState(0);

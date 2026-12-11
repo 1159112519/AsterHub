@@ -38,6 +38,7 @@ public sealed class StorageNode {
  public object View(){return new{id=Id,parent=Parent,name=Name,path=Path,directory=Directory,bytes=Bytes,modified=Stamp.ToString("o"),count=Count,incomplete=Incomplete};}
 }
 public sealed class StorageSnapshot {
+ internal long TrashRevision=-1;
  internal static readonly object IndexFileGate=new object();
  public string Id,DeviceId,Root,Endpoint,Error="";public bool IsLocal,Partial;public DateTime Created;public readonly Dictionary<string,StorageNode> Nodes=new Dictionary<string,StorageNode>();public string[] Largest=new string[0];public long Skipped,AccessDenied;public int EntryLimit;public bool EntryLimitReached;
  public static string EndpointFor(Server server){using(var sha=System.Security.Cryptography.SHA256.Create())return BitConverter.ToString(sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(server.IsLocal?"local":server.Host+":"+server.Port+":"+server.User)));}

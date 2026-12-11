@@ -1,12 +1,14 @@
 import {t,tr,useLocale} from '../../i18n/index.js';
 import React,{memo,useCallback,useEffect,useLayoutEffect,useMemo,useRef,useState} from 'react';
-import {ChevronDown} from 'lucide-react';
-import {Button,Chart,SectionTitle} from '../../components';
+import {ChevronDown,OctagonX} from 'lucide-react';
+import {Button,Chart,IconButton,SectionTitle} from '../../components';
 import {ProcessPath} from '../../ProcessPath';
 import {ToolNavigation} from '../../foundation/ToolNavigation';
 import {useWorkspaceState} from '../../foundation/use-workspace-state';
 import {ThemedSelect} from '../../themed-select';
 import {native} from '../bridge';
+import {canEndLocalProcess,EndLocalProcessDialog} from '../ProcessDialog';
+import {usePulseResource} from '../pulse-resources';
 import {cardKey,finite,formatTraffic,gpuAggregate,gpuValues,memoryGiB,memoryProcessEndpoints,nearestIndex,networkChanges,processes,processSampleIndex,rankChanges,shiftRange,trafficScale} from './analysis-data.mjs';
 import {CoreHistory,GpuHeadroom,MemoryHistory,NetworkQuality,clock,gib} from './AnalysisDetails';
 import {CompareRange} from './CompareRange';
@@ -23,9 +25,11 @@ const volume=formatTraffic;
 const signed=n=>!finite(n)?'—':`${n>0?'+':n<0?'−':''}${gib(Math.abs(n))}`;
 const timeLabel=(prior,point)=>point?(prior?`${clock(prior.time)}–${clock(point.time)}`:clock(point.time)):'—';
 
-export function AnalysisWorkspace({metric,deviceId,children}){useLocale();
+export function AnalysisWorkspace({metric,deviceId,children,liveSample,onEnd}){useLocale();
  const [view,setView]=useWorkspaceState(deviceId,`${metric}-resource-tools`,()=>({tab:'monitor'}));
- return <div className="ev-analysis-workspace"><ToolNavigation label={tr(`${titles[metric][0]}工具`)} items={[["monitor","运行监测"],["analysis",titles[metric][0]]]} value={view.tab} onChange={tab=>setView({tab})}>{tr(view.tab==='analysis'?<ResourceAnalysis metric={metric} deviceId={deviceId} key={`${deviceId}:${metric}`}/>:children)}</ToolNavigation></div>;
+ const tab=view.tab==='analysis'?'analysis':'monitor';
+ const items=[['monitor','运行监测'],['analysis',titles[metric][0]]];
+ return <div className="ev-analysis-workspace"><ToolNavigation label={tr(titles[metric][0]+'工具')} items={items} value={tab} onChange={tab=>setView({tab})}>{tab==='analysis'?<ResourceAnalysis metric={metric} deviceId={deviceId} liveSample={liveSample} onEnd={onEnd} key={deviceId+':'+metric}/>:children}</ToolNavigation></div>;
 }
 
 function Trend({series,points,selected,onSelect,unit,maxValue,transitionKey,from,to,markers,onMove}){useLocale();
@@ -34,10 +38,10 @@ function Trend({series,points,selected,onSelect,unit,maxValue,transitionKey,from
  const times=useMemo(()=>points.map(p=>p.time),[points]),breaks=useMemo(()=>points.map(p=>p.gapBefore),[points]);
  return <div ref={frame} className="ev-traffic-frame">{size&&<div key={transitionKey} className="ev-chart-reveal"><Chart series={series} height={size.height} measuredWidth={size.width} timestamps={times} timeDomain={[from,to]} breakBefore={breaks} unit={unit} maxValue={maxValue} selected={selected} onSelect={onSelect} calendarAxis renderOverlay={markers.length?geometry=><CompareRange {...geometry} markers={markers} onChange={onMove}/>:undefined}/></div>}</div>;
 }
-function ReadingRow({row,bar,value,children,onToggle,open,showGpu}){useLocale();
+function ReadingRow({row,bar,value,children,onToggle,open,showGpu,onEnd}){useLocale();
 
  const contents=<><span className="ev-app-info"><span className="ev-app-title"><strong title={row.name}>{row.name}</strong>{showGpu&&row.gpu!=null&&<span className="ev-gpu-tag">GPU {row.gpu}</span>}</span>{row.pid!=null&&<small>PID {row.pid}</small>}{row.path?<ProcessPath as="small" process={row}/>:row.pid!=null?<small>{t('路径未记录')}</small>:null}</span><span className="ev-app-bar" aria-hidden="true"><i style={{width:`${bar}%`}}/></span><span className="ev-app-number">{value}</span>{onToggle&&<ChevronDown size={14} aria-hidden="true"/>}</>;
- return onToggle?<><button type="button" className="ev-app" aria-label={row.name} aria-expanded={open} onClick={onToggle}>{tr(contents)}</button>{tr(open&&children)}</>:<div className="ev-app ev-app-static">{tr(contents)}</div>;
+ return <><div className="ev-app-with-action" data-action={!!onEnd}>{onToggle?<button type="button" className="ev-app" aria-label={row.name} aria-expanded={open} onClick={onToggle}>{tr(contents)}</button>:<div className="ev-app ev-app-static">{tr(contents)}</div>}{onEnd&&<IconButton icon={OctagonX} label={t('结束进程')} onClick={onEnd}/>}</div>{tr(open&&children)}</>;
 }
 function EndpointRows({markers,row}){useLocale();
  return <dl className="ev-connections ev-enter" aria-label={tr(`${row.name} 的明细`)}>{tr(markers.map(marker=><div key={marker.key}><dt className="ev-time-key" data-ev-key={marker.key} data-time={marker.time} style={{'--ev-marker':marker.color}}><i className="ev-time-dot" aria-hidden="true"/><span>{tr(clock(marker.time))}（{tr(marker.label)}）</span></dt><dd>{tr(gib(marker.key==='start'?row.before:row.value))}</dd></div>))}</dl>;
@@ -48,7 +52,7 @@ const netRate=(p,adapter,field)=>{
 };
 const noPoints=[];
 const analysisQuery=createAnalysisQuery(params=>native.request('analysis.query',params,{timeout:26000}));
-export const ResourceAnalysis=memo(function ResourceAnalysis({metric,deviceId}){useLocale();
+export const ResourceAnalysis=memo(function ResourceAnalysis({metric,deviceId,liveSample,onEnd}){useLocale();
  const cpu=metric==='cpu',gpu=metric==='gpu',net=metric==='network',memory=metric==='memory';
  const [title,trendTitle,rankTitle]=titles[metric],color=colors[metric];
  const [range,setRange]=useState(30),[duration,setDuration]=useState(2),[epoch,refresh]=useState(0);
@@ -127,6 +131,21 @@ export const ResourceAnalysis=memo(function ResourceAnalysis({metric,deviceId}){
  const processPrior=memory?(processEndpoints?points[processEndpoints[0]]:null):prior;
  const processPoint=memory?(processEndpoints?points[processEndpoints[1]]:null):point;
  const processMarkers=memory&&processPrior&&processPoint?markers.map((marker,i)=>({...marker,time:(i?processPoint:processPrior).time,label:i&&processPoint.time!==point.time?'终点':marker.label})):markers;
+ const [programs,refreshPrograms]=usePulseResource('programs',deviceId==='local'&&(cpu||memory));
+ const [ending,setEnding]=useState(null),[endStatus,setEndStatus]=useState(null);
+ const programSnapshot=programs.data;
+ const livePrograms=useMemo(()=>new Map((programSnapshot?.Processes??[]).filter(canEndLocalProcess).map(row=>[row.Identity,row])),[programSnapshot]);
+ const liveGpu=useMemo(()=>new Map((liveSample?.stale?[]:liveSample?.processes??[]).filter(p=>p.identity).map(p=>[JSON.stringify([p.gpu,String(p.pid),p.identity]),p])),[liveSample?.stale,liveSample?.processes]);
+ function endAction(row){
+  if(loading||net)return undefined;
+  if(gpu){
+   const match=liveGpu.get(JSON.stringify([Number(row.gpu),String(row.pid),row.identity]));
+   return match&&onEnd?()=>onEnd(match):undefined;
+  }
+  const match=livePrograms.get(row.id);
+  if(!match||Date.now()-Date.parse(programSnapshot.TimeUtc)>25000||match.Identity===endStatus?.removed)return undefined;
+  return ()=>{setEndStatus(null);setEnding(match)};
+ }
  const rows=cpu?cpuRows:net?comparison.rows.filter(r=>adapterId==='all'||r.id===adapterId):rankChanges(processes(metric,processPrior,cardId),processes(metric,processPoint,cardId)).filter(row=>!gpu||cardId!=='all'||gpuIds.some(id=>row.cardId===id));
  const process=memory&&expanded?rows.find(row=>row.id===expanded.id):null;
  const amount=r=>cpu?r.value:net?r.down+r.up:Math.abs(r.change),magnitude=Math.max(.0001,...rows.map(amount));
@@ -172,11 +191,16 @@ export const ResourceAnalysis=memo(function ResourceAnalysis({metric,deviceId}){
     <section className="ev-traffic-rank" aria-label={tr(rankTitle)}>
      <div className="ev-rank-head"><div><h3>{tr(rankTitle)}</h3><p data-selection>{tr(timeLabel(cpu?null:prior,cpu?(cpuPoint??point):point))}</p></div>{tr(end!==defaultEnd&&<Button tone="quiet" className="ev-action" onClick={()=>pick(null)}>{t("返回最近")}</Button>)}</div>
      <dl className="ev-volume ev-resource-volume" aria-live="polite">{tr(summary.map(([name,value])=><div key={name}><dt>{tr(name)}</dt><dd>{tr(value)}</dd></div>))}</dl>
-     <div ref={list} className="ev-app-list ev-analysis-scroll" tabIndex={0} role="region" aria-label={tr(rankTitle)}>{tr(rows.length?rows.map(row=><ReadingRow key={row.id} row={row} showGpu={gpu&&cardId==='all'} bar={amount(row)/magnitude*100} value={cpu?percent(row.value):net?volume(amount(row)):signed(row.change)} open={expanded?.id===row.id} onToggle={cpu||net?null:()=>setExpanded(expanded?.id===row.id?null:row)}><EndpointRows row={row} markers={processMarkers}/></ReadingRow>):<p className="ev-analysis-empty">{tr(emptyRows)}</p>)}</div>
+     <div ref={list} className="ev-app-list ev-analysis-scroll" tabIndex={0} role="region" aria-label={tr(rankTitle)}>{tr(rows.length?rows.map(row=><ReadingRow key={row.id} row={row} showGpu={gpu&&cardId==='all'} onEnd={endAction(row)} bar={amount(row)/magnitude*100} value={cpu?percent(row.value):net?volume(amount(row)):signed(row.change)} open={expanded?.id===row.id} onToggle={cpu||net?null:()=>setExpanded(expanded?.id===row.id?null:row)}><EndpointRows row={row} markers={processMarkers}/></ReadingRow>):<p className="ev-analysis-empty">{tr(emptyRows)}</p>)}</div>
      {(cpu||net||memory&&rows.length>0&&(processPrior!==prior||processPoint!==point))&&<div className="ev-traffic-foot ev-traffic-rank-foot"><span>{cpu?(cpuPoint&&cpuPoint!==point?t('已选 {0} · 进程采样 {1}',[clock(point.time),clock(cpuPoint.time)]):t('以整机 CPU 为基准；仅列出已采样进程。')):net?t(comparison.complete?'按网卡累计计数差计算。':'区间含缺样或计数重置，仅统计有记录部分。'):t('进程采样：{0}–{1}',[clock(processPrior.time),clock(processPoint.time)])}</span></div>}
     </section>
    </div>
    {tr(<div inert={loading?'':undefined}>{cpu?<CoreHistory points={points} from={snapshot.from} to={snapshot.to} selectedTime={point?.time} onPick={pick} thinned={snapshot.thinned}/>:gpu?<GpuHeadroom points={points} values={gpuData} from={snapshot.from} to={snapshot.to} prior={prior} point={point} onRange={setWindow}/>:memory?<MemoryHistory points={points} from={snapshot.from} to={snapshot.to} prior={processPrior} point={processPoint} process={process}/>:<NetworkQuality points={points} from={snapshot.from} to={snapshot.to} adapter={adapterId} prior={prior} point={point} onRange={setWindow}/>}</div>)}
   </>)}
+  {endStatus&&<p className="ev-analysis-notice" role={endStatus.error?'alert':'status'}>{tr(endStatus.text)}</p>}
+  {ending&&<EndLocalProcessDialog process={ending} deviceId={deviceId} onClose={()=>setEnding(null)} onResult={(error,row)=>{
+   setEndStatus(error?{text:error.message,error:true}:{text:'进程已结束',removed:row.Identity});
+   if(!error)void refreshPrograms();
+  }}/>}
  </section>;
 });

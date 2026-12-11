@@ -22,10 +22,6 @@
 .storage-tools .storage-explorer{border:1px solid var(--line-soft);border-radius:14px;background:var(--surface);overflow:visible}
 .storage-tools .storage-explorer-toolbar{min-height:65px;padding:12px 16px;display:flex;align-items:center;gap:12px;border-bottom:1px solid var(--line-soft)}
 .storage-tools .storage-nav-buttons{display:flex;gap:3px}
-.storage-tools .storage-breadcrumbs{display:flex;align-items:center;gap:6px;flex:1;min-width:0;overflow-x:auto;scrollbar-width:thin}
-.storage-tools .storage-breadcrumbs button{display:flex;align-items:center;justify-content:center;gap:8px;padding:8px 7px;border-radius:6px;font-size:14px;white-space:nowrap;color:var(--muted)}
-.storage-tools .storage-breadcrumbs button[aria-current]{color:var(--text);font-weight:600}
-.storage-tools .storage-breadcrumbs>svg{color:var(--dim)}
 .storage-tools .storage-search{display:flex;align-items:center;gap:9px;border:1px solid var(--line);border-radius:8px;background:var(--input);height:36px;padding:0 10px;width:210px;color:var(--dim);flex:none}
 .storage-tools .storage-search input{width:100%;border:0;background:transparent;min-width:0;height:100%;font-size:14px}
 .storage-tools .storage-search input::placeholder{color:var(--dim)}
@@ -67,7 +63,6 @@
 .storage-tools .storage-nav-buttons button:enabled:hover{background:var(--hover)}
 .storage-tools .storage-search input{padding:0;outline-offset:4px;font-family:inherit;font-weight:400;line-height:1.4}
 .storage-tools .storage-search input:focus-visible{outline:0}.storage-search:focus-within{border-color:var(--green)}
-.storage-tools .storage-breadcrumbs button[aria-current]{font-weight:400}
 .storage-tools .storage-file-actions .btn:enabled:hover{background:var(--hover)}
 .storage-tools .storage-folder-list{width:220px;padding:16px 10px;scrollbar-gutter:stable}
 .storage-tools .storage-tree-row{display:flex;align-items:center;min-width:0;border-radius:7px;color:var(--muted)}
@@ -86,7 +81,7 @@
 .storage-tools .storage-map-column>.storage-file-table{flex:1;overflow:auto;border:0;border-radius:0}
 .storage-tools .storage-map-column:has(>.storage-file-table){padding:0}
 /* The result surface fills the available workspace; only its body scrolls. */
-.native-workbench .main-content[data-page=storage]:has(>.storage-tools[data-tool=large]:not([hidden]) .storage-large-table){display:flex;flex-direction:column;padding-block-end:0}
+.native-workbench .main-content[data-page=tools]:has(>.storage-tools[data-tool=large]:not([hidden]) .storage-large-table){display:flex;flex-direction:column;padding-block-end:0}
 .storage-tools[data-tool=large]:has(.storage-large-table){padding-block-end:0}
 .storage-tools[data-tool=large]:not([hidden]),.storage-tools[data-tool=large] :is(.foundation-tool-panel:not([hidden]),.foundation-tool-view,.storage-explorer,.storage-large-results,.storage-large-table){display:flex;flex:1;flex-direction:column;min-height:0}
 .storage-tools[data-tool=large] :is(.storage-explorer,.storage-large-results,.storage-large-table){min-height:min-content}
@@ -295,7 +290,7 @@ html[data-motion=reduced] .storage-tools .storage-tile{transition:none}
 }
 
 /* The explorer takes the space below the page controls. Scrolling belongs to its panes. */
-.native-workbench .main-content[data-page=storage]:has(>.storage-tools[data-tool=analysis]:not([hidden])){display:flex;flex-direction:column;overflow:auto;scrollbar-gutter:auto}
+.native-workbench .main-content[data-page=tools]:has(>.storage-tools[data-tool=analysis]:not([hidden])){display:flex;flex-direction:column;overflow:auto;scrollbar-gutter:auto}
 .storage-tools[data-tool=analysis]:not([hidden]),.storage-tools[data-tool=analysis] :is(.foundation-tool-panel:not([hidden]),.foundation-tool-view,.storage-explorer){display:flex;flex:1 0 auto;flex-direction:column;min-height:0}
 .storage-tools[data-tool=analysis] :is(.storage-explorer-toolbar,.storage-explorer-actions){flex:none}
 .storage-tools .storage-analysis-layout>.storage-folder-list{min-height:0}

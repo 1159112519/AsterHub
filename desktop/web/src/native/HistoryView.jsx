@@ -38,8 +38,8 @@ const HistoryMetricChart=memo(function HistoryMetricChart({archive,metric,onSele
  return <Chart series={archive.series[metric]} timestamps={archive.timestamps} height={240} valueDomain={valueDomain} calendarAxis scalable rangeMinutes={archive.minutes} live={false} breakBefore={archive.breakBefore} sampleIntervals={archive.sampleIntervals} expectedInterval={archive.interval} onSelect={pick} selected={selected} selectionPopover={popover} hideHoverTooltip={activeSnapshot}/>;
 });
 
-export const HistoryView=memo(function HistoryView({deviceId}){useLocale();return <HistoryWorkspace key={deviceId} deviceId={deviceId}/>});
-const HistoryWorkspace=memo(function HistoryWorkspace({deviceId}){useLocale();
+export const HistoryView=memo(function HistoryView({liveSample,onEnd,deviceId}){useLocale();return <HistoryWorkspace key={deviceId} deviceId={deviceId} liveSample={liveSample} onEnd={onEnd}/>});
+const HistoryWorkspace=memo(function HistoryWorkspace({liveSample,onEnd,deviceId}){useLocale();
  const [view,setView]=useWorkspaceState(deviceId,'history',()=>({...defaultHistoryRange(),...readHistoryRange(deviceId)}));
  const [axisLocks,setAxisLocks]=useState({});
  const {minutes,metric,result}=view,rangeKey=historyRangeKey(view),custom=view.rangeMode==='custom',rangeMinutes=custom?(view.customTo-view.customFrom)/60000:minutes;
@@ -93,6 +93,6 @@ const HistoryWorkspace=memo(function HistoryWorkspace({deviceId}){useLocale();
    </div>
    <div className="timeline-selection"><div><Clock size={16}/><span>{t("选中时间")}</span><strong>{tr(date?date.toLocaleString(locale(),{hour12:false}):'点击曲线查看完整快照')}</strong></div><span role="status" className="history-snapshot-status">{tr(open&&reading?'正在读取快照…':'')}</span></div>
   </section>
-  {tr(fullDetails&&current&&<div className="native-history-processes"><ProcessTable device={{gpuCount:current.gpus.length}} processes={current.processes} readonly/><section className="history-memory"><SectionTitle>{t("显存快照")}</SectionTitle><div className="memory-snapshot-grid">{tr(current.gpus.map(g=><div key={g.id}><header><span>GPU {tr(g.id)}</span><strong>{tr(g.used?.toFixed(2)??'—')} / {tr(g.total?.toFixed(2)??'—')} GiB</strong></header>{tr(g.used!=null&&g.total>0&&<Meter value={g.used/g.total*100}/>)}</div>))}</div></section></div>)}
+  {tr(fullDetails&&current&&<div className="native-history-processes"><ProcessTable device={{gpuCount:current.gpus.length}} processes={current.processes} readonly onEnd={onEnd} canEnd={p=>liveSample?.processes?.some(row=>p.identity&&row.identity===p.identity&&String(row.pid)===String(p.pid)&&row.gpu===p.gpu)}/><section className="history-memory"><SectionTitle>{t("显存快照")}</SectionTitle><div className="memory-snapshot-grid">{tr(current.gpus.map(g=><div key={g.id}><header><span>GPU {tr(g.id)}</span><strong>{tr(g.used?.toFixed(2)??'—')} / {tr(g.total?.toFixed(2)??'—')} GiB</strong></header>{tr(g.used!=null&&g.total>0&&<Meter value={g.used/g.total*100}/>)}</div>))}</div></section></div>)}
  </>;
 });

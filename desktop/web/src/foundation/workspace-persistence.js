@@ -10,7 +10,7 @@ const choices=values=>value=>values.includes(value);
 const areas=value=>Array.isArray(value)&&value.length<=7&&value.every(choices(['standby','allstandby','workset','filecache','modified','registry','combine']));
 const hidden=value=>object(value)&&Object.keys(value).length<=30&&Object.entries(value).every(([key,item])=>id(key)&&typeof item==='boolean');
 const schemas={
- navigation:{page:choices(['overview','cpu','gpu','memory','network','storage','history','terminal','files'])},
+ navigation:{page:choices(['overview','cpu','gpu','memory','energy','network','storage','history','terminal','files','tools']),tool:choices([null,'cleanup','policy','analysis','large','speed'])},
  'workspace-tools':{storageTool:choices([null,'analysis','large']),memoryTool:choices(['monitor','cleanup','policy'])},
  history:{minutes:value=>number(value,1,525600),metric:choices(['cpu','gpu','memory'])},
  files:{leftId:id,rightId:id,ratio:value=>number(value,28,72),showTransfers:value=>typeof value==='boolean'},

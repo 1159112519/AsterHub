@@ -20,6 +20,7 @@
 /* A fixed one-line settings rail; selection belongs to its own row. */
 .preview5-preferences .settings-navigation .preferences-nav-label{display:block;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .preview5-preferences .settings-navigation>button.active{background:var(--settings-selected,var(--hover));transition:none}
+.preview5-preferences .preferences-actions[aria-hidden="true"]{visibility:hidden}
 :root[data-theme=marcel-light] .settings-navigation{--settings-selected:color-mix(in srgb,var(--marcel-accent) 16%,var(--marcel-side))}
 :root[data-theme=marcel-light] .settings-navigation>button:not(.active):hover{background:color-mix(in srgb,var(--marcel-accent) 6%,var(--marcel-side))}
 .settings-category-content{min-width:0;animation:settings-category-in .18s var(--ease) both}

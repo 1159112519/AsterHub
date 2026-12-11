@@ -11,7 +11,7 @@ public static class ProcessMetadata {
  const uint QueryLimitedInformation=0x1000;
  [StructLayout(LayoutKind.Sequential)]struct ProcessMemoryCounters {
   public uint Size,PageFaults;
-  public UIntPtr PeakWorkingSet,WorkingSet,QuotaPeakPagedPool,QuotaPagedPool,QuotaPeakNonPagedPool,QuotaNonPagedPool,PagefileUsage,PeakPagefileUsage;
+  public UIntPtr PeakWorkingSet,WorkingSet,QuotaPeakPagedPool,QuotaPagedPool,QuotaPeakNonPagedPool,QuotaNonPagedPool,PagefileUsage,PeakPagefileUsage,PrivateUsage;
  }
  static readonly uint MemoryCounterSize=(uint)Marshal.SizeOf(typeof(ProcessMemoryCounters));
  [DllImport("kernel32.dll",SetLastError=true)]static extern SafeProcessHandle OpenProcess(uint access,bool inherit,int pid);
@@ -24,10 +24,11 @@ public static class ProcessMetadata {
   if(handle.IsInvalid||!GetProcessTimes(handle,out created,out exit,out kernel,out user)||created<=0||exit!=0){created=0;return false;}
   cpu=kernel+user;return true;
  }
- internal static long? ReadWorkingSet(SafeProcessHandle handle){
-  var counters=new ProcessMemoryCounters{Size=MemoryCounterSize};
-  return GetProcessMemoryInfo(handle,ref counters,MemoryCounterSize)?(long?)counters.WorkingSet.ToUInt64():null;
+ internal static void ReadMemory(SafeProcessHandle handle,out long? resident,out long? privateBytes){
+  resident=null;privateBytes=null;var counters=new ProcessMemoryCounters{Size=MemoryCounterSize};
+  if(GetProcessMemoryInfo(handle,ref counters,MemoryCounterSize)){resident=(long)counters.WorkingSet.ToUInt64();privateBytes=(long)counters.PrivateUsage.ToUInt64();}
  }
+ internal static long? ReadWorkingSet(SafeProcessHandle handle){long? resident,ignored;ReadMemory(handle,out resident,out ignored);return resident;}
  internal static string ReadImage(SafeProcessHandle handle,StringBuilder buffer){
   int size=buffer.Capacity;buffer.Length=0;
   if(QueryFullProcessImageName(handle,0,buffer,ref size))return buffer.ToString();

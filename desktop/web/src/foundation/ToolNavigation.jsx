@@ -19,16 +19,22 @@ export function ToolNavigation({label,items,value,onChange,actions,children}){
    const scale=host.offsetWidth?frame.width/host.offsetWidth:1;
    setIndicator(old=>{const next={left:(rect.left-frame.left)/scale-host.clientLeft+host.scrollLeft,width:button.offsetWidth};return old&&Math.abs(old.left-next.left)<.1&&Math.abs(old.width-next.width)<.1?old:next});
   };
-  measure();const observer=new ResizeObserver(measure);observer.observe(host);
+  measure();reveal(buttons.current.get(value));const observer=new ResizeObserver(measure);observer.observe(host);
   for(const button of buttons.current.values())observer.observe(button);
   return()=>observer.disconnect();
  },[value,signature]);
+ function reveal(button){
+  const host=list.current;if(!button||!host||host.scrollWidth<=host.clientWidth)return;
+  const left=button.offsetLeft-3,right=button.offsetLeft+button.offsetWidth+3;
+  if(left<host.scrollLeft)host.scrollLeft=left;
+  else if(right>host.scrollLeft+host.clientWidth)host.scrollLeft=right-host.clientWidth;
+ }
  function keyDown(event){
   if(event.altKey||event.ctrlKey||event.metaKey)return;
   const index=items.findIndex(([id])=>buttons.current.get(id)===document.activeElement);
   if(index<0)return;
   const next=event.key==='ArrowRight'?(index+1)%items.length:event.key==='ArrowLeft'?(index-1+items.length)%items.length:event.key==='Home'?0:event.key==='End'?items.length-1:-1;
-  if(next<0)return;event.preventDefault();const id=items[next][0];buttons.current.get(id)?.focus({preventScroll:true});if(id!==value)onChange(id);
+  if(next<0)return;event.preventDefault();const id=items[next][0];const button=buttons.current.get(id);button?.focus({preventScroll:true});reveal(button);if(id!==value)onChange(id);
  }
  const navigation=<nav ref={list} className="foundation-tool-navigation" role="tablist" aria-label={tr(label)} onKeyDown={keyDown}>
   {items.map(([id,name])=><button type="button" role="tab" key={id} id={tabId(id)} ref={node=>{node?buttons.current.set(id,node):buttons.current.delete(id)}} aria-selected={value===id} aria-controls={panelId(id)} tabIndex={value===id?0:-1} onClick={()=>{if(id!==value)onChange(id)}}><span className="tool-label">{tr(name)}</span></button>)}

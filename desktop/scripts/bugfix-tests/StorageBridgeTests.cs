@@ -22,6 +22,12 @@ public static class StorageBridgeTests {
   var retry=HeldDirectory(root,"retry",endpoint);var restore=HeldDirectory(root,"restore",endpoint);var neverDelete=Path.Combine(root,"file.txt");
   Call(window,"SaveStorageTrash",new List<StorageTrashEntry>{retry,restore});
   if(ReadEntry(window,retry.Id).RemainingBytes.HasValue)throw new Exception("old recovery size fallback changed");
+  var manifest=Path.Combine(root,"Storage","recycle.json");
+  using(var shared=new FileStream(manifest,FileMode.Open,FileAccess.Read,FileShare.Read)){
+   var writer=Task.Run(()=>Call(window,"SaveStorageTrash",new List<StorageTrashEntry>{retry,restore}));
+   if(writer.IsCompleted)writer.GetAwaiter().GetResult();
+   Thread.Sleep(120);shared.Dispose();writer.GetAwaiter().GetResult();
+  }
   using(var c=new FileConnection(server)){
    c.Connect(CancellationToken.None).GetAwaiter().GetResult();
    foreach(var entry in new[]{retry,restore}){
@@ -34,7 +40,17 @@ public static class StorageBridgeTests {
      if((long)Get(listed,"bytes")!=10)throw new Exception("recycle list must show only remaining bytes");
     }
    }
-   Call(window,"ChangeTrash",server,c,new[]{retry.Id},true,CleanupJob());
+   // A slow SQLite read must not hold a completed delete in the write queue.
+   // Read-only DOS attributes must not make a selected held file undeletable.
+   File.SetAttributes(Directory.GetFiles(retry.Held).Single(),FileAttributes.ReadOnly);
+   var queryLock=(SemaphoreSlim)WindowType.GetField("storageQueries",Hidden).GetValue(window);
+   queryLock.Wait();
+   Task delete=null;bool completedWithoutReader=false;
+   try{
+    delete=Task.Run(()=>Call(window,"ChangeTrash",server,c,new[]{retry.Id},true,CleanupJob()));
+    completedWithoutReader=delete.Wait(TimeSpan.FromSeconds(3));
+   }finally{queryLock.Release();if(delete!=null)delete.GetAwaiter().GetResult();}
+   if(!completedWithoutReader)throw new Exception("permanent deletion waited for an unrelated index query after removing the target");
    Call(window,"ChangeTrash",server,c,new[]{restore.Id},false,CleanupJob());
    if(Directory.Exists(retry.Held)||ReadEntry(window,retry.Id).State!="deleted"||Directory.GetFiles(restore.Original).Length!=1||!ReadEntry(window,restore.Id).Restored||!File.Exists(neverDelete))throw new Exception("retry or restore after partial delete failed or touched a non-target");
    var masks=WindowType.GetMethod("MasksSnapshot",BindingFlags.Static|BindingFlags.NonPublic);var restored=ReadEntry(window,restore.Id);

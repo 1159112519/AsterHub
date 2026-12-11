@@ -58,6 +58,33 @@ public sealed class FileConnection : IDisposable {
  public Stream OpenNew(string path){return Device.IsLocal?(Stream)new FileStream(path,FileMode.CreateNew,FileAccess.Write,FileShare.None,131072,true):client.Open(path,FileMode.CreateNew,FileAccess.Write);}
  public void RemoveEmptyDirectory(string path){if(Device.IsLocal)Directory.Delete(path,false);else client.DeleteDirectory(path);}
  public void RemoveOwnPart(string path){if(Device.IsLocal){if(File.Exists(path))File.Delete(path);}else if(client!=null&&client.IsConnected&&client.Exists(path))client.DeleteFile(path);}
+ // The recycle bridge has already constrained this path to its own holding directory.
+ // Revalidate every ancestor and the file before unlinking; use one metadata read per level.
+ public void RemoveCheckedStorageFile(string path,long size,DateTime stamp){
+  const string changed="回收区文件已变化，剩余项目已保留";
+  if(Device.IsLocal){
+   for(string parent=FileTools.Parent(true,path);!string.IsNullOrEmpty(parent);){
+    var attributes=File.GetAttributes(parent);
+    if((attributes&FileAttributes.ReparsePoint)!=0||(attributes&FileAttributes.Directory)==0)throw new IOException(changed);
+    string next=FileTools.Parent(true,parent);if(next==parent)break;parent=next;
+   }
+   var file=new FileInfo(path);var flags=file.Attributes;
+   if((flags&(FileAttributes.ReparsePoint|FileAttributes.Directory))!=0||file.Length!=size||Math.Abs((file.LastWriteTimeUtc-stamp.ToUniversalTime()).TotalSeconds)>1)throw new IOException(changed);
+   // DOS read-only is different from access denied. Change only this already validated
+   // held file, and restore the attribute if Windows refuses to remove it.
+   bool readOnly=(flags&FileAttributes.ReadOnly)!=0;
+   if(readOnly)file.IsReadOnly=false;
+   try{File.Delete(path);}catch{if(readOnly)try{var remaining=new FileInfo(path);if(remaining.Exists&&(remaining.Attributes&FileAttributes.ReparsePoint)==0&&remaining.Length==size&&remaining.LastWriteTimeUtc==file.LastWriteTimeUtc)remaining.IsReadOnly=true;}catch(IOException){}catch(UnauthorizedAccessException){}throw;}
+   return;
+  }
+  for(string parent=FileTools.Parent(false,path);!string.IsNullOrEmpty(parent);){
+   var attributes=client.GetAttributes(parent);if(attributes.IsSymbolicLink||!attributes.IsDirectory)throw new IOException(changed);
+   string next=FileTools.Parent(false,parent);if(next==parent)break;parent=next;
+  }
+  var target=client.GetAttributes(path);
+  if(target.IsSymbolicLink||!target.IsRegularFile||target.Size!=size||Math.Abs((target.LastWriteTimeUtc-stamp.ToUniversalTime()).TotalSeconds)>1)throw new IOException(changed);
+  client.DeleteFile(path);
+ }
  public void Commit(string part,string dest,bool replace){if(Device.IsLocal){if(replace&&File.Exists(dest))File.Replace(part,dest,null);else File.Move(part,dest);}else{if(replace)client.RenameFile(part,dest,true);else client.RenameFile(part,dest);}}
  public void UndoCopy(string path,string expectedHash,DateTime stamp,long length){
  // Only the exact successful copy may be removed. Never traverse links or recurse.

@@ -101,13 +101,21 @@ internal sealed class StoragePagedIndex:IDisposable {
     if(node==null){int cut=path.LastIndexOf('/');if(cut>=0)using(var q=db.Prepare("SELECT "+Columns+FromNodes+"WHERE p.directory=1 AND p.path_key=? AND n.name COLLATE "+(Metadata.IsLocal?"AH_IGNORECASE":"AH_ORDINAL")+"=? AND n.removed=0")){q.Bind(1,path.Substring(0,cut));q.Bind(2,path.Substring(cut+1));if(q.Row())node=Read(q);}}
     if(node==null||node.Parent==null)continue;
     // A file stores only its parent and name. Only directories store full paths.
-    if(node.Directory){string prefix=path+"/";using(var q=db.Prepare("UPDATE nodes SET removed=1 WHERE directory=1 AND (path_key=? OR (path_key>=? AND path_key<?))")){q.Bind(1,path);q.Bind(2,prefix);q.Bind(3,path+"0");q.Done();}using(var q=db.Prepare("UPDATE nodes SET removed=1 WHERE directory=0 AND removed=0 AND parent IN(SELECT id FROM nodes WHERE directory=1 AND (path_key=? OR (path_key>=? AND path_key<?)))")){q.Bind(1,path);q.Bind(2,prefix);q.Bind(3,path+"0");q.Done();}}
+    if(node.Directory)MarkRemovedTree(path);
     else using(var q=db.Prepare("UPDATE nodes SET removed=1 WHERE id=?")){q.Bind(1,node.Id);q.Done();}
     string parent=node.Parent;while(parent!=null){var ancestor=Node(parent);using(var q=db.Prepare("UPDATE nodes SET bytes=MAX(0,bytes-?),count=MAX(0,count-?) WHERE id=?")){q.Bind(1,node.Bytes);q.Bind(2,node.Directory?node.Count:1);q.Bind(3,parent);q.Done();}parent=ancestor.Parent;}
    }
    using(var q=db.Prepare("UPDATE meta SET overlay=? WHERE id=1")){q.Bind(1,version);q.Done();}db.Exec("COMMIT;");
   }catch{db.Exec("ROLLBACK;");throw;}
   RememberValidated(indexPath);
+ }
+ void MarkRemovedTree(string path){
+  // Separate equality from the range so SQLite can seek in the path index for both.
+  // Searching by parent avoids sweeping the global largest-file index for a small subtree.
+  const string descendants="SELECT id FROM nodes INDEXED BY paths WHERE directory=1 AND path_key=? UNION ALL SELECT id FROM nodes INDEXED BY paths WHERE directory=1 AND path_key>=? AND path_key<?";
+  string prefix=path+"/",end=path+"0";
+  using(var q=db.Prepare("UPDATE nodes INDEXED BY children SET removed=1 WHERE directory=0 AND removed=0 AND parent IN("+descendants+")")){q.Bind(1,path);q.Bind(2,prefix);q.Bind(3,end);q.Done();}
+  using(var q=db.Prepare("UPDATE nodes SET removed=1 WHERE id IN("+descendants+")")){q.Bind(1,path);q.Bind(2,prefix);q.Bind(3,end);q.Done();}
  }
  internal object Query(Dictionary<string,object> p,CancellationToken token){
   Func<string,string,string> text=(key,fallback)=>p.ContainsKey(key)?Convert.ToString(p[key]):fallback;

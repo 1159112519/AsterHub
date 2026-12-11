@@ -11,7 +11,7 @@ using System.Threading.Tasks;
 public static class Local {
  [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Auto)]class MemoryStatus {public uint Length=(uint)Marshal.SizeOf(typeof(MemoryStatus));public uint Load;public ulong TotalPhys,AvailPhys,TotalPage,AvailPage,TotalVirtual,AvailVirtual,AvailExtended;}
  [DllImport("kernel32.dll",CharSet=CharSet.Auto,SetLastError=true)]static extern bool GlobalMemoryStatusEx([In,Out]MemoryStatus data);
- public static Metrics Collect(){var m=new Metrics();var peripheral=Task.Run(()=>{try{PeripheralCollector.CollectLocal(m);}catch{}});var cpu=Task.Run(()=>CollectCpu(m));var gpu=Task.Run(()=>CollectGpu(m));
+ public static Metrics Collect(){var m=new Metrics(); OverviewSensors.Apply(m);m.Battery=BatteryTelemetry.Read(); var peripheral=Task.Run(()=>{try{PeripheralCollector.CollectLocal(m);}catch{}});var cpu=Task.Run(()=>CollectCpu(m));var gpu=Task.Run(()=>CollectGpu(m));
  var memory=new MemoryStatus();if(GlobalMemoryStatusEx(memory))m.Mem=((memory.TotalPhys-memory.AvailPhys)/1048576)+" / "+(memory.TotalPhys/1048576)+" MiB";
  try{var drive=new DriveInfo(Path.GetPathRoot(Environment.SystemDirectory));m.Disk=((drive.TotalSize-drive.TotalFreeSpace)*100.0/drive.TotalSize).ToString("0")+"% used / "+(drive.TotalFreeSpace/1073741824.0).ToString("0.0")+"G free";}catch{}
  Task.WaitAll(peripheral,cpu,gpu);m.Hardware=HardwareInventory.Get(Storage.LocalServer());return m;}
